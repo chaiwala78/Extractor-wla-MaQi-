@@ -1,0 +1,1 @@
+import{t as e}from"./jsx-dev-runtime-DWQnfwjN.js";import{nt as t}from"./index-CBItte6Y.js";var n=e(),r=`/app/applet/admin-web/src/routes/catalog.tsx?tsr-split=component`,i=()=>(0,n.jsxDEV)(t,{to:`/sections`,replace:!0},void 0,!1,{fileName:r,lineNumber:2,columnNumber:30},void 0);export{i as component};

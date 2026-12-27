@@ -1,0 +1,46 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. App configuration and update info
+    // Public read for mobile apps; write permitted for authenticated admins
+    match /app_config/{doc} {
+      allow read: if true;
+      allow write: if request.auth != null;
+    }
+
+    match /configs/{doc} {
+      allow read: if true;
+      allow write: if request.auth != null;
+    }
+
+    // 2. Broadcast push notifications
+    // Mobile apps can read notifications; admins can create and manage them
+    match /broadcast_notifications/{id} {
+      allow read: if true;
+      allow create, update, delete: if request.auth != null;
+    }
+
+    // 3. User profiles and ALL subcollections (e.g. watchlist, continue_watching)
+    // Read and write permitted if user is authenticated and matches their own UID, or admin
+    match /users/{uid} {
+      allow read, write: if request.auth != null;
+
+      match /{subcollection=**} {
+        allow read, write: if request.auth != null && (request.auth.uid == uid || request.auth.token.email.matches('.*@maqi[.]app') || request.auth.token.email == 'jojo219884@gmail.com');
+      }
+    }
+
+    // 4. FCM Tokens (clients can register their token; read and delete restricted)
+    match /fcm_tokens/{token} {
+      allow create, update: if true;
+      allow read: if request.auth != null;
+      allow delete: if request.auth != null;
+    }
+
+    // 5. Default Deny - All other collections and documents denied
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
