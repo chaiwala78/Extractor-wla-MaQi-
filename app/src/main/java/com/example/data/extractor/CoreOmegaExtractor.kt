@@ -255,7 +255,10 @@ checkMedia();
      * Direct HTTP extractor for FirePlayer / Ravok (`https://ravok.buzz/video/<hash>`).
      * Simultaneously fires the POST `do=getVideo` API and scrapes English subtitles from the HTML page.
      */
-    private suspend fun extractFirePlayerDirectHttp(pageUrl: String): ExtractResult? = coroutineScope {
+    private suspend fun extractFirePlayerDirectHttp(
+        pageUrl: String,
+        embedReferer: String? = null
+    ): ExtractResult? = coroutineScope {
         try {
             val hashMatch = VIDEO_HASH_REGEX.find(pageUrl)
                 ?: Regex("""([a-fA-F0-9]{32})""").find(pageUrl)
@@ -263,32 +266,49 @@ checkMedia();
             val videoHash = hashMatch.groupValues[1]
             val baseOrigin = extractOrigin(pageUrl)?.trimEnd('/') ?: AppSecurityUtil.getRavokBaseUrl().trimEnd('/')
             val refererHeader = "$baseOrigin/"
+            val postRefererCandidates = buildList {
+                if (!embedReferer.isNullOrBlank()) add(embedReferer.trim())
+                if (pageUrl.contains("ravok.", ignoreCase = true)) {
+                    add("https://animesalt.cx/")
+                }
+                add(refererHeader)
+            }.distinct()
 
             // Run POST getVideo and lightweight HTML subtitle scrape concurrently!
             val postJob = async(Dispatchers.IO) {
                 val postUrl = "$baseOrigin/player/index.php?data=$videoHash&do=getVideo"
-                val formBody = FormBody.Builder()
-                    .add("hash", videoHash)
-                    .add("r", refererHeader)
-                    .build()
-                val req = Request.Builder()
-                    .url(postUrl)
-                    .post(formBody)
-                    .header("User-Agent", WebViewExtractorEngine.DESKTOP_USER_AGENT)
-                    .header("Referer", pageUrl)
-                    .header("Origin", baseOrigin)
-                    .header("X-Requested-With", "XMLHttpRequest")
-                    .build()
+                for (rVal in postRefererCandidates) {
+                    val formBody = FormBody.Builder()
+                        .add("hash", videoHash)
+                        .add("r", rVal)
+                        .build()
+                    val req = Request.Builder()
+                        .url(postUrl)
+                        .post(formBody)
+                        .header("User-Agent", WebViewExtractorEngine.DESKTOP_USER_AGENT)
+                        .header("Referer", pageUrl)
+                        .header("Origin", baseOrigin)
+                        .header("X-Requested-With", "XMLHttpRequest")
+                        .build()
 
-                fastHttpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
-                    val bodyStr = resp.body?.string()?.trim().orEmpty()
-                    if (!bodyStr.startsWith("{")) return@use null
-                    val json = JSONObject(bodyStr)
-                    val secured = json.optString("securedLink", "").replace("\\/", "/").trim()
-                    val source = json.optString("videoSource", "").replace("\\/", "/").trim()
-                    secured.takeIf { it.startsWith("http") } ?: source.takeIf { it.startsWith("http") }
+                    val candidateUrl = try {
+                        fastHttpClient.newCall(req).execute().use { resp ->
+                            if (!resp.isSuccessful) return@use null
+                            val bodyStr = resp.body?.string()?.trim().orEmpty()
+                            if (!bodyStr.startsWith("{")) return@use null
+                            val json = JSONObject(bodyStr)
+                            val secured = json.optString("securedLink", "").replace("\\/", "/").trim()
+                            val source = json.optString("videoSource", "").replace("\\/", "/").trim()
+                            secured.takeIf { it.startsWith("http") } ?: source.takeIf { it.startsWith("http") }
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (!candidateUrl.isNullOrBlank()) {
+                        return@async candidateUrl
+                    }
                 }
+                null
             }
 
             val subtitlesJob = async(Dispatchers.IO) {

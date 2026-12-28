@@ -105,11 +105,12 @@ fun MaQiDetailCollapsingTopBar(
     trailingContent: (@Composable RowScope.() -> Unit)? = null
 ) {
     val easedBar = maQiSmoothstep(0.0f, 1.0f, collapseFraction)
+    val bgAlpha = maQiSmoothstep(0.0f, 0.65f, collapseFraction)
 
     val glassBackground = Brush.verticalGradient(
         colors = listOf(
-            Color(0xFF0A0B10).copy(alpha = easedBar * 0.96f),
-            Color(0xFF10121A).copy(alpha = easedBar * 0.90f)
+            Color(0xFF0A0B10).copy(alpha = bgAlpha * 0.97f),
+            Color(0xFF0E0E14).copy(alpha = bgAlpha * 0.96f)
         )
     )
 

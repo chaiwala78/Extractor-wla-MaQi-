@@ -10,8 +10,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -34,7 +36,9 @@ import com.example.data.downloader.DownloadState
 import com.example.data.downloader.HlsParser
 import com.example.data.downloader.MasterPlaylistInfo
 import com.example.data.downloader.VideoQualityVariant
+import com.example.data.extractor.DirectStreamResolver
 import com.example.data.extractor.ExtractResult
+import com.example.data.extractor.ExtractedStreamLink
 import com.example.data.extractor.ExtractedSubtitleTrack
 import com.example.data.local.AnimeDatabase
 import com.example.data.moviebox.MovieBoxDubVariant
@@ -58,6 +62,21 @@ data class BulkEpisodeItem(
     val pageUrl: String = ""
 )
 
+private data class DownloadableServerOption(
+    val key: String,
+    val url: String,
+    val cdnLabel: String,
+    val typeLabel: String,
+    val sizeBytes: Long,
+    val sizeLabel: String,
+    val estimatedSizeMb: Double,
+    val isRealSize: Boolean,
+    val isLightest: Boolean,
+    val headers: Map<String, String>,
+    val subtitles: List<ExtractedSubtitleTrack>,
+    val audioLabel: String
+)
+
 private data class DownloadableQualityItem(
     val key: String,
     val qualityLabel: String,
@@ -67,7 +86,9 @@ private data class DownloadableQualityItem(
     val directUrl: String,
     val headers: Map<String, String>,
     val subtitles: List<ExtractedSubtitleTrack>,
-    val audioLabel: String
+    val audioLabel: String,
+    val cdnLabel: String = "",
+    val serverOptions: List<DownloadableServerOption> = emptyList()
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,6 +118,10 @@ fun DownloadOptionsBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val activeDownloadsMap by DownloadManager.activeDownloads.collectAsState()
+    LaunchedEffect(context) {
+        com.example.data.DataSaverManager.init(context)
+    }
+    val dataSaverEnabled by com.example.data.DataSaverManager.isEnabled.collectAsState()
     val animeDao = remember(context) { AnimeDatabase.getDatabase(context).animeDao() }
     val completedDownloads by animeDao.getAllDownloads().collectAsState(initial = emptyList())
 
@@ -125,6 +150,7 @@ fun DownloadOptionsBottomSheet(
         )
     }
     var selectedQualityKey by remember(animeId, seasonNumber) { mutableStateOf("") }
+    var selectedServerUrl by remember(animeId, seasonNumber) { mutableStateOf("") }
 
     val distinctEpisodes = remember(episodeList, seasonNumber) {
         episodeList
@@ -163,7 +189,11 @@ fun DownloadOptionsBottomSheet(
                 val result: ExtractResult? = if (retryNonce == 0 && preExtractedResult != null && preHasDownloadable) {
                     preExtractedResult
                 } else {
-                    val effectiveTmdbId = if (animeId >= 10_000_000) animeId - 10_000_000 else animeId.coerceAtLeast(0)
+                    val effectiveTmdbId = when {
+                        animeId >= 50_000_000 -> 0
+                        animeId >= 10_000_000 -> animeId - 10_000_000
+                        else -> animeId.coerceAtLeast(0)
+                    }
                     val isAnimeItem = pageUrl.startsWith("tmdb://anime/", ignoreCase = true)
                     val anilistId = if (isAnimeItem && animeId in 1..9_999_999) animeId else null
                     com.example.data.extractor.DirectStreamResolver.resolve(
@@ -201,9 +231,14 @@ fun DownloadOptionsBottomSheet(
                         playlistInfo = parsedHls
                         run {
                             val allPool = (result.downloadLinks + result.streamLinks).distinctBy { it.url }
-                            val mergedPool = allPool
+                            val nonDashPool = allPool
                                 .filter { !it.type.equals("dash", ignoreCase = true) && !it.url.contains(".mpd", ignoreCase = true) }
                                 .ifEmpty { allPool }
+                            val mergedPool = if (dataSaverEnabled) {
+                                com.example.data.DataSaverManager.filterLinksForDataSaver(nonDashPool, isMovie)
+                            } else {
+                                nonDashPool
+                            }
                             val linkAudios = mergedPool.map { it.audio.ifBlank { "Hindi Dub" } }.distinct()
                             val hlsAudios = parsedHls?.audioTracks?.map { it.name }.orEmpty()
                             val allAudios = (linkAudios + hlsAudios).distinct()
@@ -239,12 +274,17 @@ fun DownloadOptionsBottomSheet(
         }
     }
 
-    val availableLanguages = remember(extractedResult, playlistInfo) {
+    val availableLanguages = remember(extractedResult, playlistInfo, dataSaverEnabled, isMovie) {
         val res = extractedResult
         val pool = if (res != null) {
             val all = (res.downloadLinks + res.streamLinks).distinctBy { it.url }
-            all.filter { !it.type.equals("dash", ignoreCase = true) && !it.url.contains(".mpd", ignoreCase = true) }
+            val nonDash = all.filter { !it.type.equals("dash", ignoreCase = true) && !it.url.contains(".mpd", ignoreCase = true) }
                 .ifEmpty { all }
+            if (dataSaverEnabled) {
+                com.example.data.DataSaverManager.filterLinksForDataSaver(nonDash, isMovie)
+            } else {
+                nonDash
+            }
         } else emptyList()
         val fromLinks = pool
             .map { it.audio.ifBlank { "Hindi Dub" } }
@@ -256,14 +296,24 @@ fun DownloadOptionsBottomSheet(
         (fromLinks + fromHls).distinct()
     }
 
-    val qualityItems = remember(extractedResult, playlistInfo, selectedLanguage, selectedDub, isMovie, pageUrl) {
+    val qualityItems = remember(extractedResult, playlistInfo, selectedLanguage, selectedDub, isMovie, pageUrl, dataSaverEnabled) {
         val list = mutableListOf<DownloadableQualityItem>()
         val res = extractedResult
         val activeAudioLabel = selectedDub?.language ?: selectedLanguage
+        val isAnimeItem = pageUrl.startsWith("tmdb://anime/", ignoreCase = true)
+        val preferredAudioCode = if (activeAudioLabel.contains("en", ignoreCase = true) ||
+            activeAudioLabel.contains("orig", ignoreCase = true)
+        ) "en" else "hi"
+
         val candidatePool = if (res != null) {
             val all = (res.downloadLinks + res.streamLinks).distinctBy { it.url }
-            all.filter { !it.type.equals("dash", ignoreCase = true) && !it.url.contains(".mpd", ignoreCase = true) }
+            val nonDash = all.filter { !it.type.equals("dash", ignoreCase = true) && !it.url.contains(".mpd", ignoreCase = true) }
                 .ifEmpty { all }
+            if (dataSaverEnabled) {
+                com.example.data.DataSaverManager.filterLinksForDataSaver(nonDash, isMovie)
+            } else {
+                nonDash
+            }
         } else {
             emptyList()
         }
@@ -277,10 +327,27 @@ fun DownloadOptionsBottomSheet(
                     availableLanguages.size <= 1
             }.ifEmpty { candidatePool }
 
-            val hlsVariants = playlistInfo?.videoVariants.orEmpty()
+            val rawHlsVariants = playlistInfo?.videoVariants.orEmpty()
+            val hlsVariants = if (dataSaverEnabled && rawHlsVariants.isNotEmpty()) {
+                rawHlsVariants.filter { it.height <= com.example.data.DataSaverManager.MAX_HEIGHT }
+                    .ifEmpty { listOfNotNull(rawHlsVariants.minByOrNull { it.height }) }
+            } else {
+                rawHlsVariants
+            }
             val firstLink = matchingLinks.first()
 
             if (firstLink.type.equals("hls", ignoreCase = true) && hlsVariants.size > 1 && matchingLinks.none { it.type.equals("mp4", ignoreCase = true) }) {
+                val hlsServerOptions = buildRankedServerOptions(
+                    links = matchingLinks,
+                    res = res,
+                    fallbackHeight = hlsVariants.firstOrNull()?.height ?: 1080,
+                    isMovie = isMovie,
+                    isAnime = isAnimeItem,
+                    preferredAudioCode = preferredAudioCode,
+                    activeAudioLabel = activeAudioLabel,
+                    selectedDubLanguage = selectedDub?.language
+                )
+                val primaryServer = hlsServerOptions.firstOrNull()
                 hlsVariants.forEach { v ->
                     val qLabel = if (v.height >= 2160) "4K" else "${v.height}p"
                     list.add(
@@ -290,50 +357,61 @@ fun DownloadOptionsBottomSheet(
                             height = v.height,
                             estimatedSizeMb = v.estimatedSizeMb,
                             isRealSize = false,
-                            directUrl = firstLink.url.ifBlank { res.url },
-                            headers = firstLink.headers.ifEmpty { res.headers },
-                            subtitles = firstLink.subtitles.ifEmpty { res.subtitleTracks },
-                            audioLabel = activeAudioLabel
+                            directUrl = primaryServer?.url ?: firstLink.url.ifBlank { res.url },
+                            headers = primaryServer?.headers ?: firstLink.headers.ifEmpty { res.headers },
+                            subtitles = primaryServer?.subtitles ?: firstLink.subtitles.ifEmpty { res.subtitleTracks },
+                            audioLabel = activeAudioLabel,
+                            cdnLabel = primaryServer?.cdnLabel.orEmpty(),
+                            serverOptions = hlsServerOptions
                         )
                     )
                 }
             } else {
-                val seenHeights = mutableSetOf<Int>()
-                matchingLinks.forEach { link ->
-                    val height = when {
-                        link.quality.contains("2160") || link.quality.contains("4K", ignoreCase = true) -> 2160
-                        link.quality.contains("1080") -> 1080
-                        link.quality.contains("720") -> 720
-                        link.quality.contains("480") -> 480
-                        link.quality.contains("360") -> 360
-                        else -> 1080
-                    }
-                    if (seenHeights.add(height) && list.size < 5) {
-                        val isReal = link.sizeBytes > 0L
-                        val realMb = if (isReal) {
-                            link.sizeBytes.toDouble() / (1024.0 * 1024.0)
-                        } else {
-                            estimateSizeMb(height, isMovie)
-                        }
-                        val qLabel = if (height >= 2160) "4K" else "${height}p"
-                        list.add(
-                            DownloadableQualityItem(
-                                key = "${qLabel}_${link.id}",
-                                qualityLabel = qLabel,
-                                height = height,
-                                estimatedSizeMb = realMb,
-                                isRealSize = isReal,
-                                directUrl = link.url,
-                                headers = link.headers.ifEmpty { res.headers },
-                                subtitles = link.subtitles.ifEmpty { res.subtitleTracks },
-                                audioLabel = selectedDub?.language ?: link.audio.ifBlank { activeAudioLabel }
-                            )
+                val groupedByHeight = matchingLinks
+                    .distinctBy { it.url }
+                    .groupBy { parseQualityHeight(it.quality) }
+                    .entries
+                    .sortedByDescending { it.key }
+                    .take(5)
+
+                groupedByHeight.forEach { (height, linksForHeight) ->
+                    val serverOptions = buildRankedServerOptions(
+                        links = linksForHeight,
+                        res = res,
+                        fallbackHeight = height,
+                        isMovie = isMovie,
+                        isAnime = isAnimeItem,
+                        preferredAudioCode = preferredAudioCode,
+                        activeAudioLabel = activeAudioLabel,
+                        selectedDubLanguage = selectedDub?.language
+                    )
+                    val primary = serverOptions.firstOrNull() ?: return@forEach
+                    val qLabel = if (height >= 2160) "4K" else "${height}p"
+                    list.add(
+                        DownloadableQualityItem(
+                            key = "${qLabel}_${primary.key}",
+                            qualityLabel = qLabel,
+                            height = height,
+                            estimatedSizeMb = primary.estimatedSizeMb,
+                            isRealSize = primary.isRealSize,
+                            directUrl = primary.url,
+                            headers = primary.headers,
+                            subtitles = primary.subtitles,
+                            audioLabel = primary.audioLabel,
+                            cdnLabel = primary.cdnLabel,
+                            serverOptions = serverOptions
                         )
-                    }
+                    )
                 }
             }
         } else {
-            val variants = playlistInfo?.videoVariants.orEmpty()
+            val rawVariants = playlistInfo?.videoVariants.orEmpty()
+            val variants = if (dataSaverEnabled && rawVariants.isNotEmpty()) {
+                rawVariants.filter { it.height <= com.example.data.DataSaverManager.MAX_HEIGHT }
+                    .ifEmpty { listOfNotNull(rawVariants.minByOrNull { it.height }) }
+            } else {
+                rawVariants
+            }
             variants.forEach { v ->
                 val qLabel = if (v.height >= 2160) "4K" else "${v.height}p"
                 list.add(
@@ -362,6 +440,34 @@ fun DownloadOptionsBottomSheet(
     LaunchedEffect(qualityItems) {
         if (qualityItems.isNotEmpty() && qualityItems.none { it.qualityLabel == selectedQualityKey }) {
             selectedQualityKey = qualityItems.first().qualityLabel
+        }
+    }
+
+    LaunchedEffect(selectedQualityItem?.key, selectedQualityItem?.serverOptions) {
+        val opts = selectedQualityItem?.serverOptions.orEmpty()
+        if (opts.isNotEmpty() && opts.none { it.url == selectedServerUrl }) {
+            selectedServerUrl = opts.first().url
+        } else if (opts.isEmpty()) {
+            selectedServerUrl = ""
+        }
+    }
+
+    val activeQualityResolved = remember(selectedQualityItem, selectedServerUrl) {
+        selectedQualityItem?.let { q ->
+            val chosen = q.serverOptions.firstOrNull { it.url == selectedServerUrl }
+                ?: q.serverOptions.firstOrNull()
+            if (chosen != null) {
+                val keepHlsVariantSize = !chosen.isRealSize && chosen.typeLabel == "HLS" && q.estimatedSizeMb > 0.0 && !q.isRealSize
+                q.copy(
+                    estimatedSizeMb = if (keepHlsVariantSize) q.estimatedSizeMb else chosen.estimatedSizeMb,
+                    isRealSize = if (keepHlsVariantSize) false else chosen.isRealSize,
+                    directUrl = chosen.url,
+                    headers = chosen.headers,
+                    subtitles = chosen.subtitles,
+                    audioLabel = chosen.audioLabel.ifBlank { q.audioLabel },
+                    cdnLabel = chosen.cdnLabel
+                )
+            } else q
         }
     }
 
@@ -471,12 +577,12 @@ fun DownloadOptionsBottomSheet(
                     modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
                 )
             } else {
-                val activeQuality = selectedQualityItem
+                val activeQuality = activeQualityResolved
                 val activeQualityLabel = activeQuality?.qualityLabel ?: "1080p"
                 val activeAudioLabel = activeQuality?.audioLabel ?: (selectedDub?.language ?: selectedLanguage)
                 val hasAudioChoices = sortedDubs.size > 1 || availableLanguages.size > 1
 
-                // 2. COMPACT RESOURCES CARD (Audio Dropdown + Quality Pills)
+                // 2. COMPACT RESOURCES CARD (Audio Dropdown + Quality Pills + Server/Size Picker)
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = MaQiDesign.Card,
@@ -495,20 +601,53 @@ fun DownloadOptionsBottomSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                text = "Resources",
-                                color = PureWhite,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = MazzardFontFamily
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Resources",
+                                    color = PureWhite,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = MazzardFontFamily
+                                )
+                                if (dataSaverEnabled) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .background(themeColor.copy(alpha = 0.14f))
+                                            .border(0.7.dp, themeColor.copy(alpha = 0.45f), RoundedCornerShape(50))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                            .testTag("download_data_saver_pill")
+                                    ) {
+                                        Text(
+                                            text = "Data Saver",
+                                            color = themeColor,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            fontFamily = MazzardFontFamily
+                                        )
+                                    }
+                                }
+                            }
                             if (activeQuality != null) {
                                 val sizeStr = formatMbSize(activeQuality.estimatedSizeMb)
+                                val baseSizeText = if (activeQuality.isRealSize) sizeStr else "~$sizeStr / ${if (isMovie) "movie" else "ep"}"
+                                val headerRight = if (activeQuality.serverOptions.size > 1 && activeQuality.cdnLabel.isNotBlank()) {
+                                    "${activeQuality.cdnLabel} • $baseSizeText"
+                                } else {
+                                    baseSizeText
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (activeQuality.isRealSize) sizeStr else "~$sizeStr / ${if (isMovie) "movie" else "ep"}",
+                                    text = headerRight,
                                     color = LightGreyText.copy(alpha = 0.78f),
                                     fontSize = 11.5.sp,
-                                    fontFamily = MazzardFontFamily
+                                    fontFamily = MazzardFontFamily,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                             }
                         }
@@ -665,6 +804,49 @@ fun DownloadOptionsBottomSheet(
                                         modifier = Modifier
                                             .widthIn(min = 78.dp)
                                             .testTag("bulk_quality_${item.qualityLabel}")
+                                    )
+                                }
+                            }
+                        }
+
+                        val serverOptions = activeQuality?.serverOptions.orEmpty()
+                        if (serverOptions.size > 1) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = "Server & Size",
+                                    color = LightGreyText.copy(alpha = 0.78f),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = MazzardFontFamily
+                                )
+                                Text(
+                                    text = "${serverOptions.size} options",
+                                    color = LightGreyText.copy(alpha = 0.56f),
+                                    fontSize = 11.sp,
+                                    fontFamily = MazzardFontFamily
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(7.dp))
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 176.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                serverOptions.forEachIndexed { idx, opt ->
+                                    val isSelected = opt.url == activeQuality?.directUrl
+                                    ServerOptionRow(
+                                        option = opt,
+                                        selected = isSelected,
+                                        themeColor = themeColor,
+                                        onClick = { selectedServerUrl = opt.url },
+                                        modifier = Modifier.testTag("download_server_${activeQualityLabel}_$idx")
                                     )
                                 }
                             }
@@ -893,12 +1075,18 @@ fun DownloadOptionsBottomSheet(
                         Spacer(modifier = Modifier.height(12.dp))
 
                         Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                            val isServerSwitched = activeProgress != null &&
+                                (activeProgress.state == DownloadState.FAILED || activeProgress.state == DownloadState.PAUSED) &&
+                                item.directUrl.isNotBlank() &&
+                                activeProgress.directStreamUrl.isNotBlank() &&
+                                item.directUrl != activeProgress.directStreamUrl
                             QualityDownloadItemRow(
                                 item = item,
                                 themeColor = themeColor,
                                 onThemeColor = onThemeColor,
                                 activeProgress = activeProgress,
                                 isCompleted = isCompletedInDb || activeProgress?.state == DownloadState.COMPLETED,
+                                isServerSwitched = isServerSwitched,
                                 onStartDownload = {
                                     val headersJson = encodeHeadersJson(item.headers)
                                     val subtitlesJson = encodeSubtitlesJson(item.subtitles)
@@ -1198,12 +1386,200 @@ private fun encodeSubtitlesJson(subtitles: List<ExtractedSubtitleTrack>): String
 }
 
 @Composable
+private fun ServerOptionRow(
+    option: DownloadableServerOption,
+    selected: Boolean,
+    themeColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val displayRight = when {
+        option.isRealSize -> option.sizeLabel
+        else -> option.typeLabel
+    }
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 40.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .background(
+                if (selected) themeColor.copy(alpha = 0.14f)
+                else MaQiDesign.CardElevated
+            )
+            .border(
+                width = if (selected) 1.dp else 0.7.dp,
+                color = if (selected) themeColor.copy(alpha = 0.65f) else MaQiDesign.Border,
+                shape = RoundedCornerShape(9.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = option.cdnLabel,
+                color = if (selected) PureWhite else PureWhite.copy(alpha = 0.88f),
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                fontFamily = MazzardFontFamily,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (option.isRealSize && !option.cdnLabel.contains(option.typeLabel, ignoreCase = true)) {
+                Text(
+                    text = option.typeLabel,
+                    color = LightGreyText.copy(alpha = 0.68f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFamily = MazzardFontFamily,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(MaQiDesign.Surface.copy(alpha = 0.75f))
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+            if (option.isLightest) {
+                Text(
+                    text = "Lighter",
+                    color = Color(0xFF4ADE80),
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = MazzardFontFamily,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color(0xFF4ADE80).copy(alpha = 0.14f))
+                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = displayRight,
+                color = if (selected) themeColor else LightGreyText.copy(alpha = 0.78f),
+                fontSize = 11.5.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                fontFamily = MazzardFontFamily,
+                maxLines = 1
+            )
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = "Selected server",
+                    tint = themeColor,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
+}
+
+private fun parseQualityHeight(quality: String): Int = when {
+    quality.contains("2160") || quality.contains("4K", ignoreCase = true) || quality.contains("UHD", ignoreCase = true) -> 2160
+    quality.contains("1080") || quality.equals("FHD", ignoreCase = true) -> 1080
+    quality.contains("720") -> 720
+    quality.contains("480") -> 480
+    quality.contains("360") -> 360
+    else -> 1080
+}
+
+private fun inferCdnLabel(link: ExtractedStreamLink): String {
+    val host = link.cdnHost.trim()
+    if (host.isNotBlank()) return host
+    val urlLower = link.url.lowercase(Locale.US)
+    val idLower = link.id.lowercase(Locale.US)
+    return when {
+        urlLower.contains("pixeldrain") -> "PixelDrain"
+        urlLower.contains("r2.cloudflarestorage") ||
+            urlLower.contains("r2.dev") ||
+            urlLower.contains("workers.dev") -> "Cloudflare R2"
+        urlLower.contains("fsl") || urlLower.contains("polgen") || urlLower.contains("hubcdn") -> "FSLv2"
+        idLower.startsWith("w2m_s31_") -> "Server 31"
+        idLower.startsWith("w2m_s39_") -> "Server 39"
+        idLower.startsWith("w2m_s42_") -> "Server 42"
+        idLower.startsWith("w2m_s33_") -> "Server 33"
+        idLower.startsWith("justanime_") -> link.name.substringBefore("•").trim().ifBlank { "Anime HD" }
+        else -> "Direct CDN"
+    }
+}
+
+private fun buildRankedServerOptions(
+    links: List<ExtractedStreamLink>,
+    res: ExtractResult,
+    fallbackHeight: Int,
+    isMovie: Boolean,
+    isAnime: Boolean,
+    preferredAudioCode: String,
+    activeAudioLabel: String,
+    selectedDubLanguage: String?
+): List<DownloadableServerOption> {
+    val deduped = links.filter { it.url.isNotBlank() }.distinctBy { it.url }
+    if (deduped.isEmpty()) return emptyList()
+
+    val ranked = DirectStreamResolver.rankForDownload(
+        links = deduped,
+        isAnime = isAnime,
+        preferredAudio = preferredAudioCode
+    )
+
+    val positiveSizes = ranked.mapNotNull { it.sizeBytes.takeIf { b -> b > 0L } }.distinct()
+    val minPositiveSize = if (positiveSizes.size >= 2) positiveSizes.minOrNull() else null
+
+    return ranked.map { link ->
+        val urlLower = link.url.lowercase(Locale.US)
+        val isHls = link.type.equals("hls", ignoreCase = true) ||
+            urlLower.contains(".m3u8") ||
+            urlLower.contains("/resolve/cj/")
+        val pathOnly = urlLower.substringBefore("?").substringBefore("#")
+        val typeLabel = when {
+            isHls -> "HLS"
+            pathOnly.endsWith(".mkv") -> "MKV"
+            else -> "MP4"
+        }
+        val isReal = link.sizeBytes > 0L
+        val realMb = if (isReal) {
+            link.sizeBytes.toDouble() / (1024.0 * 1024.0)
+        } else {
+            estimateSizeMb(fallbackHeight, isMovie)
+        }
+        val sizeText = when {
+            link.sizeLabel.isNotBlank() -> link.sizeLabel.trim()
+            isReal -> formatMbSize(realMb)
+            else -> typeLabel
+        }
+        val cdnLabel = inferCdnLabel(link)
+        DownloadableServerOption(
+            key = link.id.ifBlank { link.url },
+            url = link.url,
+            cdnLabel = cdnLabel,
+            typeLabel = typeLabel,
+            sizeBytes = link.sizeBytes,
+            sizeLabel = sizeText,
+            estimatedSizeMb = realMb,
+            isRealSize = isReal,
+            isLightest = minPositiveSize != null && link.sizeBytes == minPositiveSize,
+            headers = link.headers.ifEmpty { res.headers },
+            subtitles = link.subtitles.ifEmpty { res.subtitleTracks },
+            audioLabel = selectedDubLanguage ?: link.audio.ifBlank { activeAudioLabel }
+        )
+    }
+}
+
+@Composable
 private fun QualityDownloadItemRow(
     item: DownloadableQualityItem,
     themeColor: Color,
     onThemeColor: Color,
     activeProgress: DownloadProgress?,
     isCompleted: Boolean,
+    isServerSwitched: Boolean = false,
     onStartDownload: () -> Unit,
     onPauseDownload: () -> Unit,
     onResumeDownload: () -> Unit
@@ -1301,27 +1677,33 @@ private fun QualityDownloadItemRow(
 
         val btnColor = when {
             isCompleted -> Color(0xFF4ADE80).copy(alpha = 0.16f)
+            isFailed && isServerSwitched -> themeColor
             isFailed -> MaQiDesign.Danger
+            isPaused && isServerSwitched -> themeColor
             isPaused -> Color(0xFFFFB74D)
             else -> themeColor
         }
         val btnContentColor = when {
             isCompleted -> Color(0xFF4ADE80)
+            isFailed && isServerSwitched -> onThemeColor
             isFailed -> PureWhite
+            isPaused && isServerSwitched -> onThemeColor
             isPaused -> Color(0xFF09090B)
             else -> onThemeColor
         }
         val btnIcon = when {
             isCompleted -> Icons.Default.Check
             isDownloadingOrQueued -> Icons.Default.Pause
-            isPaused -> Icons.Default.PlayArrow
-            isFailed -> Icons.Default.Refresh
+            isPaused && !isServerSwitched -> Icons.Default.PlayArrow
+            isFailed && !isServerSwitched -> Icons.Default.Refresh
             else -> Icons.Default.Download
         }
         val btnLabel = when {
             isCompleted -> "Downloaded"
             isDownloadingOrQueued -> "Pause (${activeProgress?.progressPercent ?: 0}%)"
+            isPaused && isServerSwitched -> "Download"
             isPaused -> "Resume Download"
+            isFailed && isServerSwitched -> "Download"
             isFailed -> "Retry Download"
             else -> "Download"
         }
@@ -1331,7 +1713,7 @@ private fun QualityDownloadItemRow(
                 when {
                     isCompleted -> Unit
                     isDownloadingOrQueued -> onPauseDownload()
-                    isPaused || isFailed -> onResumeDownload()
+                    (isPaused || isFailed) && !isServerSwitched -> onResumeDownload()
                     else -> onStartDownload()
                 }
             },

@@ -54,7 +54,9 @@ class HlsDownloader(private val context: Context) {
         private const val MIN_STORAGE_RESERVE_BYTES = 50L * 1024L * 1024L // 50 MB
         private const val MAX_SEGMENT_RETRIES = 5
         private const val MAX_DIRECT_RECONNECTS = 5
-        private const val HLS_PARALLEL_WORKERS = 4 // Prevents CDN 429/503 throttling & socket resets
+        private const val MAX_FALLBACK_ALTERNATES = 2
+        const val DEFAULT_HLS_PARALLEL_WORKERS = 4 // Prevents CDN 429/503 throttling & socket resets
+        private const val HLS_PARALLEL_WORKERS = DEFAULT_HLS_PARALLEL_WORKERS
         private const val PROGRESS_FILE_NAME = "progress.json"
         private const val META_FILE_NAME = "request_meta.json"
         private const val SUBTITLES_FILE_NAME = "subtitles.json"
@@ -89,13 +91,16 @@ class HlsDownloader(private val context: Context) {
         directStreamUrl: String = "",
         headersJson: String = "",
         subtitlesJson: String = "",
+        animeId: Int = 0,
+        parallelWorkers: Int = DEFAULT_HLS_PARALLEL_WORKERS,
         isPauseRequested: () -> Boolean = { false },
+        onStreamSwitched: (newUrl: String, newHeadersJson: String, newSubtitlesJson: String) -> Unit = { _, _, _ -> },
         onProgress: suspend (downloadedSegments: Int, totalSegments: Int, downloadedBytes: Long, totalBytes: Long, speedFormatted: String) -> Unit
     ): HlsDownloadResult = withContext(Dispatchers.IO) {
         Log.d(TAG, "Starting offline download for $animeTitle - S${seasonNumber}E${episodeNumber} [$targetQuality, $targetLanguage]")
 
         val normalizedQuality = targetQuality.ifBlank { "720p" }
-        val dirName = DownloadManager.buildDownloadDirName(animeTitle, seasonNumber, episodeNumber, normalizedQuality, targetLanguage)
+        val dirName = DownloadManager.buildDownloadDirName(animeId, animeTitle, seasonNumber, episodeNumber, normalizedQuality, targetLanguage)
         val downloadDir = DownloadStorage.resolveDownloadDir(context, dirName).apply { mkdirs() }
         val metaFile = File(downloadDir, META_FILE_NAME)
 
@@ -104,15 +109,28 @@ class HlsDownloader(private val context: Context) {
         var resolvedHeaders = parseHeadersJson(headersJson)
         var resolvedSubtitles = parseSubtitlesJson(subtitlesJson)
         var resolvedPageUrl = pageUrl
+        var previousMetaDirectUrl = ""
 
-        if (resolvedDirectUrl.isBlank() && metaFile.exists()) {
+        if (metaFile.exists()) {
             try {
                 val metaJson = JSONObject(metaFile.readText())
-                if (resolvedPageUrl.isBlank()) resolvedPageUrl = metaJson.optString("pageUrl", "")
-                resolvedDirectUrl = metaJson.optString("directStreamUrl", "")
-                if (resolvedHeaders.isEmpty()) resolvedHeaders = parseHeadersJson(metaJson.optString("headersJson", ""))
-                if (resolvedSubtitles.isEmpty()) resolvedSubtitles = parseSubtitlesJson(metaJson.optString("subtitlesJson", ""))
+                previousMetaDirectUrl = metaJson.optString("directStreamUrl", "")
+                if (resolvedDirectUrl.isBlank()) {
+                    if (resolvedPageUrl.isBlank()) resolvedPageUrl = metaJson.optString("pageUrl", "")
+                    resolvedDirectUrl = previousMetaDirectUrl
+                    if (resolvedHeaders.isEmpty()) resolvedHeaders = parseHeadersJson(metaJson.optString("headersJson", ""))
+                    if (resolvedSubtitles.isEmpty()) resolvedSubtitles = parseSubtitlesJson(metaJson.optString("subtitlesJson", ""))
+                }
             } catch (_: Exception) {}
+        }
+
+        // If user explicitly switched to a different server URL, drop partial files from the previous server
+        if (resolvedDirectUrl.isNotBlank() &&
+            previousMetaDirectUrl.isNotBlank() &&
+            resolvedDirectUrl != previousMetaDirectUrl
+        ) {
+            Log.w(TAG, "Download URL changed from previous attempt; clearing partial files to prevent corrupt mix")
+            clearPartialDownloadFiles(downloadDir)
         }
 
         if (resolvedDirectUrl.isNotBlank() || resolvedPageUrl.isNotBlank()) {
@@ -126,7 +144,7 @@ class HlsDownloader(private val context: Context) {
         }
 
         // 2. Obtain ExtractResult (from direct URL, tmdb:// scheme, or CoreOmegaExtractor)
-        var extractResult: ExtractResult = when {
+        val initialResult: ExtractResult = when {
             resolvedDirectUrl.isNotBlank() -> {
                 ExtractResult(
                     url = resolvedDirectUrl,
@@ -157,79 +175,89 @@ class HlsDownloader(private val context: Context) {
             else -> throw StreamExtractionException("No valid stream URL available for download.")
         }
 
-        // Download sidecar subtitles (.vtt / .srt) into downloadDir for offline playback
-        if (extractResult.subtitleTracks.isNotEmpty()) {
-            downloadOfflineSubtitles(downloadDir, extractResult.subtitleTracks, extractResult.headers)
-        }
+        val triedUrls = mutableSetOf<String>()
+        var activeResult = initialResult
+        var lastError: Exception? = null
 
-        // 3. Determine whether stream is Direct MP4 or HLS (.m3u8)
-        val isHls = isStreamHls(extractResult.url, extractResult.headers)
-        if (!isHls) {
-            return@withContext try {
-                downloadDirectMp4WithResume(
-                    streamUrl = extractResult.url,
-                    headers = extractResult.headers,
-                    downloadDir = downloadDir,
-                    qualityTag = normalizedQuality,
-                    languageTag = targetLanguage,
-                    isPauseRequested = isPauseRequested,
-                    onProgress = onProgress
-                )
-            } catch (e: Exception) {
-                if (e is DownloadPausedException || e is kotlinx.coroutines.CancellationException || e is StorageFullException) throw e
-                // If pre-extracted direct URL expired or returned invalid/403 data, re-extract fresh link from tmdb:// URI
-                if (resolvedDirectUrl.isNotBlank() && resolvedPageUrl.startsWith("tmdb://", ignoreCase = true)) {
-                    Log.w(TAG, "Direct stream URL failed (${e.message}), re-extracting fresh link from $resolvedPageUrl")
-                    val fresh = resolveFromTmdbUri(
-                        resolvedPageUrl,
-                        animeTitle,
-                        seasonNumber,
-                        episodeNumber,
-                        targetQuality,
-                        targetLanguage,
-                        excludeUrl = extractResult.url
-                    ) ?: throw e
-                    saveRequestMeta(metaFile, resolvedPageUrl, fresh.url, fresh.headers, fresh.subtitleTracks)
-                    if (!isStreamHls(fresh.url, fresh.headers)) {
-                        downloadDirectMp4WithResume(
-                            streamUrl = fresh.url,
-                            headers = fresh.headers,
-                            downloadDir = downloadDir,
-                            qualityTag = normalizedQuality,
-                            languageTag = targetLanguage,
-                            isPauseRequested = isPauseRequested,
-                            onProgress = onProgress
-                        )
-                    } else {
-                        downloadHlsStream(
-                            initialExtractResult = fresh,
-                            resolvedPageUrl = resolvedPageUrl,
-                            metaFile = metaFile,
-                            downloadDir = downloadDir,
-                            normalizedQuality = normalizedQuality,
-                            targetQuality = targetQuality,
-                            targetLanguage = targetLanguage,
-                            isPauseRequested = isPauseRequested,
-                            onProgress = onProgress
-                        )
-                    }
+        for (attempt in 0..MAX_FALLBACK_ALTERNATES) {
+            coroutineContext.ensureActive()
+            if (isPauseRequested()) {
+                throw DownloadPausedException()
+            }
+
+            triedUrls.add(activeResult.url)
+
+            // Download sidecar subtitles (.vtt / .srt) into downloadDir for offline playback
+            if (activeResult.subtitleTracks.isNotEmpty()) {
+                downloadOfflineSubtitles(downloadDir, activeResult.subtitleTracks, activeResult.headers)
+            }
+
+            try {
+                val isHls = isStreamHls(activeResult.url, activeResult.headers)
+                return@withContext if (!isHls) {
+                    downloadDirectMp4WithResume(
+                        streamUrl = activeResult.url,
+                        headers = activeResult.headers,
+                        downloadDir = downloadDir,
+                        qualityTag = normalizedQuality,
+                        languageTag = targetLanguage,
+                        isPauseRequested = isPauseRequested,
+                        onProgress = onProgress
+                    )
                 } else {
+                    downloadHlsStream(
+                        initialExtractResult = activeResult,
+                        resolvedPageUrl = resolvedPageUrl,
+                        metaFile = metaFile,
+                        downloadDir = downloadDir,
+                        normalizedQuality = normalizedQuality,
+                        targetQuality = targetQuality,
+                        targetLanguage = targetLanguage,
+                        parallelWorkers = parallelWorkers,
+                        isPauseRequested = isPauseRequested,
+                        onProgress = onProgress
+                    )
+                }
+            } catch (e: Exception) {
+                if (e is DownloadPausedException || e is kotlinx.coroutines.CancellationException || e is StorageFullException) {
                     throw e
                 }
+                lastError = e
+                val canTryAlternate = attempt < MAX_FALLBACK_ALTERNATES &&
+                    resolvedPageUrl.startsWith("tmdb://", ignoreCase = true)
+                if (!canTryAlternate) {
+                    throw e
+                }
+
+                Log.w(TAG, "Stream failed (${e.message}), resolving fallback server ${attempt + 1}/$MAX_FALLBACK_ALTERNATES from $resolvedPageUrl")
+                val fresh = resolveFromTmdbUri(
+                    tmdbUri = resolvedPageUrl,
+                    title = animeTitle,
+                    seasonNumber = seasonNumber,
+                    episodeNumber = episodeNumber,
+                    targetQuality = targetQuality,
+                    targetLanguage = targetLanguage,
+                    excludeUrls = triedUrls
+                ) ?: throw e
+
+                if (fresh.url.isBlank() || fresh.url in triedUrls) {
+                    throw e
+                }
+
+                // Clear partial bytes before switching to a DIFFERENT file/URL so .part data never mixes
+                clearPartialDownloadFiles(downloadDir)
+                saveRequestMeta(metaFile, resolvedPageUrl, fresh.url, fresh.headers, fresh.subtitleTracks)
+                onStreamSwitched(
+                    fresh.url,
+                    encodeHeadersJson(fresh.headers),
+                    encodeSubtitlesJson(fresh.subtitleTracks)
+                )
+                Log.w(TAG, "Switched download to alternate server (${attempt + 1}/$MAX_FALLBACK_ALTERNATES): ${fresh.sourceName}")
+                activeResult = fresh
             }
         }
 
-        return@withContext downloadHlsStream(
-            initialExtractResult = extractResult,
-            resolvedPageUrl = resolvedPageUrl,
-            metaFile = metaFile,
-            downloadDir = downloadDir,
-            normalizedQuality = normalizedQuality,
-            targetQuality = targetQuality,
-            targetLanguage = targetLanguage,
-            isPauseRequested = isPauseRequested,
-            onProgress = onProgress
-        )
+        throw (lastError ?: StreamExtractionException("Unable to download $animeTitle after trying alternate servers."))
     }
 
     private suspend fun downloadHlsStream(
@@ -240,6 +268,7 @@ class HlsDownloader(private val context: Context) {
         normalizedQuality: String,
         targetQuality: String,
         targetLanguage: String,
+        parallelWorkers: Int = DEFAULT_HLS_PARALLEL_WORKERS,
         isPauseRequested: () -> Boolean,
         onProgress: suspend (downloadedSegments: Int, totalSegments: Int, downloadedBytes: Long, totalBytes: Long, speedFormatted: String) -> Unit
     ): HlsDownloadResult {
@@ -255,15 +284,26 @@ class HlsDownloader(private val context: Context) {
         ?: throw IOException("No valid video stream variant found in playlist.")
 
         val selectedAudio = if (masterInfo.audioTracks.isNotEmpty()) {
-            masterInfo.audioTracks.firstOrNull {
-                it.name.equals(targetLanguage, ignoreCase = true) ||
-                    it.language.equals(targetLanguage, ignoreCase = true)
-            } ?: masterInfo.audioTracks.firstOrNull {
-                it.name.contains("hindi", ignoreCase = true) ||
-                    it.name.equals("hi", ignoreCase = true) ||
-                    it.name.equals("hin", ignoreCase = true) ||
-                    it.language?.startsWith("hi", ignoreCase = true) == true
-            } ?: masterInfo.audioTracks.firstOrNull()
+            val tl = targetLanguage.trim().lowercase(Locale.US)
+            fun matchesLang(track: AudioTrackInfo, query: String): Boolean {
+                if (query.isBlank() || query == "default") return false
+                val n = track.name.lowercase(Locale.US)
+                val l = track.language?.lowercase(Locale.US).orEmpty()
+                if (n == query || l == query || n.contains(query) || (l.isNotBlank() && query.contains(l))) return true
+                return when {
+                    query.contains("hi") -> l.startsWith("hi") || n.contains("hindi")
+                    query.contains("tam") || query == "ta" -> l.startsWith("ta") || n.contains("tamil")
+                    query.contains("tel") || query == "te" -> l.startsWith("te") || n.contains("telugu")
+                    query.contains("mal") || query == "ml" -> l.startsWith("ml") || n.contains("malayalam")
+                    query.contains("ben") || query.contains("ban") || query == "bn" -> l.startsWith("bn") || n.contains("bengali") || n.contains("bangla")
+                    query.contains("eng") || query == "en" -> l.startsWith("en") || n.contains("english")
+                    query.contains("jp") || query.contains("ja") -> l.startsWith("ja") || l.startsWith("jp") || n.contains("japan")
+                    else -> false
+                }
+            }
+            masterInfo.audioTracks.firstOrNull { matchesLang(it, tl) }
+                ?: masterInfo.audioTracks.firstOrNull { matchesLang(it, "hindi") }
+                ?: masterInfo.audioTracks.firstOrNull()
         } else {
             null
         }
@@ -305,7 +345,7 @@ class HlsDownloader(private val context: Context) {
         val currentSpeedRef = java.util.concurrent.atomic.AtomicReference("0.0 MB/s")
         val lastProgressSaveTime = java.util.concurrent.atomic.AtomicLong(0L)
         val progressMutex = kotlinx.coroutines.sync.Mutex()
-        val hlsSemaphore = kotlinx.coroutines.sync.Semaphore(HLS_PARALLEL_WORKERS)
+        val hlsSemaphore = kotlinx.coroutines.sync.Semaphore(parallelWorkers.coerceIn(1, HLS_PARALLEL_WORKERS))
 
         suspend fun downloadSegmentsParallel(
             urls: List<String>,
@@ -750,7 +790,7 @@ class HlsDownloader(private val context: Context) {
         episodeNumber: Int,
         targetQuality: String,
         targetLanguage: String,
-        excludeUrl: String = ""
+        excludeUrls: Set<String> = emptySet()
     ): ExtractResult? {
         val cleaned = tmdbUri.removePrefix("tmdb://").substringBefore("?")
         val parts = cleaned.split("/")
@@ -760,6 +800,9 @@ class HlsDownloader(private val context: Context) {
         val isAnime = mediaType.equals("anime", ignoreCase = true)
         val tmdbId = if (rawId >= 10_000_000) rawId - 10_000_000 else rawId
         val anilistId = if (isAnime && rawId in 1..9_999_999) rawId else null
+        val preferredAudio = if (targetLanguage.contains("en", ignoreCase = true) ||
+            targetLanguage.contains("orig", ignoreCase = true)
+        ) "en" else "hi"
 
         val extracted = DirectStreamResolver.resolve(
             context = context,
@@ -770,33 +813,112 @@ class HlsDownloader(private val context: Context) {
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
             isAnime = isAnime,
-            preferredAudio = if (targetLanguage.contains("en", ignoreCase = true) || targetLanguage.contains("orig", ignoreCase = true)) "en" else "hi"
+            preferredAudio = preferredAudio
         ) ?: return null
 
-        val rawPool = (extracted.downloadLinks + extracted.streamLinks).distinctBy { it.url }
-        val candidatePool = if (excludeUrl.isNotBlank()) {
-            rawPool.filter { it.url != excludeUrl }.ifEmpty { rawPool }
+        val allPlayable = (extracted.downloadLinks + extracted.streamLinks)
+            .distinctBy { it.url }
+            .filter { !it.type.equals("dash", ignoreCase = true) && !it.url.contains(".mpd", ignoreCase = true) }
+        val filtered = if (excludeUrls.isNotEmpty()) {
+            allPlayable.filter { it.url !in excludeUrls }
         } else {
-            rawPool
+            allPlayable
+        }
+        if (filtered.isEmpty()) {
+            return if (excludeUrls.isNotEmpty()) null else extracted
         }
 
-        val matchingLink = candidatePool.firstOrNull {
-            it.quality.contains(targetQuality, ignoreCase = true) &&
-                it.audio.contains(targetLanguage, ignoreCase = true)
-        } ?: candidatePool.firstOrNull {
-            it.quality.contains(targetQuality, ignoreCase = true)
-        } ?: candidatePool.firstOrNull {
-            it.audio.contains(targetLanguage, ignoreCase = true)
-        } ?: candidatePool.firstOrNull()
+        val rankedPool = DirectStreamResolver.rankForDownload(
+            links = filtered,
+            isAnime = isAnime,
+            preferredAudio = preferredAudio
+        )
+
+        val normTargetQ = targetQuality.trim().lowercase(Locale.US)
+        fun matchesQuality(q: String): Boolean {
+            val ql = q.lowercase(Locale.US)
+            if (normTargetQ.isBlank()) return true
+            if (normTargetQ.contains("4k") || normTargetQ.contains("2160")) {
+                return ql.contains("4k") || ql.contains("2160")
+            }
+            return ql.contains(normTargetQ)
+        }
+
+        fun matchesAudio(audio: String): Boolean {
+            val al = audio.lowercase(Locale.US)
+            val tl = targetLanguage.lowercase(Locale.US)
+            return when {
+                tl.isBlank() || tl == "default" -> true
+                al.contains(tl) || tl.contains(al) -> true
+                tl.contains("hindi") || tl == "hi" || tl == "hin" -> al.contains("hindi") || al.contains("multi") || al.contains("dual")
+                tl.contains("eng") || tl == "en" -> al.contains("eng") || al.contains("orig") || al.contains("multi")
+                else -> false
+            }
+        }
+
+        val matchingLink = rankedPool.firstOrNull { matchesQuality(it.quality) && matchesAudio(it.audio) }
+            ?: rankedPool.firstOrNull { matchesQuality(it.quality) }
+            ?: rankedPool.firstOrNull { matchesAudio(it.audio) }
+            ?: rankedPool.firstOrNull()
 
         return if (matchingLink != null) {
             extracted.copy(
                 url = matchingLink.url,
                 headers = matchingLink.headers.ifEmpty { extracted.headers },
-                subtitleTracks = matchingLink.subtitles.ifEmpty { extracted.subtitleTracks }
+                subtitleTracks = matchingLink.subtitles.ifEmpty { extracted.subtitleTracks },
+                sourceName = matchingLink.cdnHost.ifBlank { matchingLink.name.ifBlank { matchingLink.type.uppercase(Locale.US) } }
             )
         } else {
-            extracted
+            null
+        }
+    }
+
+    private fun clearPartialDownloadFiles(downloadDir: File) {
+        try {
+            File(downloadDir, PROGRESS_FILE_NAME).delete()
+            File(downloadDir, "master.m3u8").delete()
+            File(downloadDir, "video.m3u8").delete()
+            File(downloadDir, "index.m3u8").delete()
+            File(downloadDir, "audio").deleteRecursively()
+            downloadDir.listFiles()?.forEach { file ->
+                val name = file.name.lowercase(Locale.US)
+                val isVideoPart = name.startsWith("video.") && name.endsWith(".part")
+                val isVideoTemp = name in setOf("video.mp4", "video.mkv", "video.webm", "video.mov", "video.ts")
+                val isSegment = (name.startsWith("vid_") && name.endsWith(".ts")) || name.endsWith(".tmp")
+                if (isVideoPart || isVideoTemp || isSegment) {
+                    file.delete()
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun encodeHeadersJson(headers: Map<String, String>): String {
+        if (headers.isEmpty()) return ""
+        return try {
+            val obj = JSONObject()
+            headers.forEach { (k, v) -> obj.put(k, v) }
+            obj.toString()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun encodeSubtitlesJson(subtitles: List<ExtractedSubtitleTrack>): String {
+        if (subtitles.isEmpty()) return ""
+        return try {
+            val arr = JSONArray()
+            subtitles.forEach { sub ->
+                arr.put(
+                    JSONObject().apply {
+                        put("lang", sub.lang)
+                        put("url", sub.url)
+                        put("isDefault", sub.isDefault)
+                    }
+                )
+            }
+            arr.toString()
+        } catch (_: Exception) {
+            ""
         }
     }
 

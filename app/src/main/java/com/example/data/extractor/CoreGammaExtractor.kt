@@ -257,9 +257,10 @@ object CoreGammaExtractor {
                     else -> "Direct CDN"
                 }
 
-                // Allow 1080p & 2160p (4K) streams up to 14 GB to play directly inside ExoPlayer!
-                // Only block explicit "Download Only" links or massive raw >14 GB remuxes from auto-play.
-                val isDownloadOnly = (parsedBytes > 14_000_000_000L) ||
+                // Allow 1080p & 2160p (4K) streams up to 14 GB for movies / 5 GB for TV episodes to auto-play inside ExoPlayer;
+                // larger files stay marked isDownloadOnly = true so they remain available in downloads.
+                val autoPlayCapBytes = if (isMovie) 14_000_000_000L else 5_000_000_000L
+                val isDownloadOnly = (parsedBytes > autoPlayCapBytes) ||
                     combinedMeta.contains("Download Only", ignoreCase = true)
 
                 val qualityTag = if (quality.equals("2160p", ignoreCase = true)) "4K 2160p" else quality

@@ -4,26 +4,27 @@ import android.content.Context
 import android.content.Intent
 
 /**
- * Configuration and helper for native app sharing.
+ * Configuration and helper for native app sharing & social community links.
+ * Dynamically updated via RemoteConfigManager from Firestore `app_config/global`.
  */
 object AppShareConfig {
-    /**
-     * Easily replaceable configuration value for the MaQi app download link.
-     * Replace this URL or set via app_config/global in Firestore.
-     */
     var appDownloadLink: String = "https://maqiii.web.app/download"
+    var shareMessageTemplate: String =
+        "🎬 Movies, Series & Anime — Free on MaQi!\nFind something great to watch anytime.\nDownload MaQi Now: {url}"
+    var telegramUrl: String = "https://t.me/maqi_anime"
+    var instagramUrl: String = ""
+    var supportUrl: String = ""
 
-    /**
-     * Pre-filled message for sharing the app via the native Android share sheet.
-     */
     fun getShareMessage(): String {
-        return "🎬 Movies, Series & More — Free on MaQi!\nFind something great to watch anytime.\nDownload MaQi Now: $appDownloadLink"
+        val tpl = shareMessageTemplate.ifBlank {
+            "🎬 Movies, Series & Anime — Free on MaQi!\nDownload MaQi Now: {url}"
+        }
+        return if (tpl.contains("{url}")) {
+            tpl.replace("{url}", appDownloadLink)
+        } else {
+            "$tpl\n$appDownloadLink"
+        }
     }
-
-    /**
-     * Opens the native Android Share Sheet pre-filling the share message.
-     * Works seamlessly with WhatsApp, Telegram, Instagram, Messages, Twitter, etc.
-     */
     fun shareApp(context: Context) {
         val sendIntent = Intent().apply {
             action = Intent.ACTION_SEND

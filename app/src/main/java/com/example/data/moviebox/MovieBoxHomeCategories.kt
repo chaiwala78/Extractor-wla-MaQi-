@@ -67,14 +67,14 @@ enum class HomeCategoryTab(
     val categoryQuickChips: List<String> = emptyList(),
     val curatedShelves: List<CuratedShelfSpec> = emptyList()
 ) {
-    ALL(label = "Trending"),
+    ALL(label = "All"),
 
     MOVIES(
-        label = "Movie",
+        label = "Movies",
         channelId = 1,
         sort = "ForYou",
         tabOperatingId = 2, // Official MovieBox Movies tab (Banner_movie tab_IN + Cinema + Top Movies + Box Office + Action + Horror)
-        categoryQuickChips = listOf("All", "Action", "Romance", "Comedy", "Thriller", "Horror", "Sci-Fi", "Drama"),
+        categoryQuickChips = listOf("All", "Bollywood", "South", "Hollywood", "Action", "Thriller", "Horror", "Comedy"),
         curatedShelves = listOf(
             CuratedShelfSpec("Bollywood Love Stories", channelId = 1, country = "India", genre = "Romance", sort = "ForYou"),
             CuratedShelfSpec("Bollywood Action & Mass", channelId = 1, country = "India", genre = "Action", sort = "Hottest"),
@@ -83,10 +83,10 @@ enum class HomeCategoryTab(
     ),
 
     SERIES(
-        label = "TV",
+        label = "TV Series",
         channelId = 2,
         sort = "ForYou",
-        categoryQuickChips = listOf("All", "Romance", "Fantasy", "Comedy", "Crime", "Action", "Sci-Fi", "Horror", "Thriller", "Drama"),
+        categoryQuickChips = listOf("All", "Indian", "K-Drama", "Western", "C-Drama", "Crime", "Comedy"),
         curatedShelves = listOf(
             CuratedShelfSpec("Indian Action & Thrillers", channelId = 2, country = "India", genre = "Action", sort = "Hottest", excludeAnimation = true),
             CuratedShelfSpec("Laugh Out Loud Comedies", channelId = 2, country = "India", genre = "Comedy", sort = "ForYou", excludeAnimation = true),

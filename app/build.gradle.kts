@@ -9,8 +9,8 @@ plugins {
   alias(libs.plugins.secrets)
 }
 
-val appVersionCode = 3
-val appVersionName = "1.2"
+val appVersionCode = 7
+val appVersionName = "1.6"
 
 android {
   namespace = "com.example"
@@ -25,6 +25,8 @@ android {
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     multiDexEnabled = true
+    // Required by Firebase Crashlytics SDK when Crashlytics Gradle plugin is not applied
+    resValue("string", "com_google_firebase_crashlytics_mapping_file_id", "maqi-v${appVersionCode}-${appVersionName.replace(".", "-")}-f2c36")
 
   }
 
@@ -78,6 +80,7 @@ android {
   buildFeatures {
     compose = true
     buildConfig = true
+    resValues = true
   }
   lint {
     abortOnError = false

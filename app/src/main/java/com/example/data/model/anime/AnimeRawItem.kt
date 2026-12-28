@@ -39,7 +39,9 @@ data class AnimeRawEpisode(
     @Json(name = "server2") val server2: String? = null,
     @Json(name = "server3") val server3: String? = null,
     @Json(name = "server4") val server4: String? = null,
-    @Json(name = "server5") val server5: String? = null
+    @Json(name = "server5") val server5: String? = null,
+    @Json(name = "title") val title: String? = null,
+    @Json(name = "thumbnail") val thumbnail: String? = null
 ) {
     /**
      * Returns the first non-empty streaming server URL available for this episode

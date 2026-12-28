@@ -174,7 +174,7 @@ fun CommunityJoinDialog(
                 Button(
                     onClick = {
                         runCatching {
-                            val url = "https://t.me/maqi_anime"
+                            val url = AppShareConfig.telegramUrl.ifBlank { "https://t.me/maqi_anime" }
                             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
                             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             context.startActivity(intent)

@@ -28,6 +28,7 @@ open class MaQiApplication : Application(), ImageLoaderFactory {
         // Initialize Firebase Crashlytics, Analytics & Performance (100% Free Lifetime Tier)
         CrashlyticsManager.init(this)
         com.example.data.analytics.AnalyticsManager.init(this)
+        com.example.data.DataSaverManager.init(this)
         try {
             com.google.firebase.perf.FirebasePerformance.getInstance().isPerformanceCollectionEnabled = true
         } catch (e: Throwable) {

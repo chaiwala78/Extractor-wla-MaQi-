@@ -611,7 +611,7 @@ fun AnimeDetailsScreen(
 
                 Spacer(modifier = Modifier.height(14.dp))
 
-                // 3. Metadata Row: Year • [ TV-MA ] • Duration / Seasons • [IMDb] Score • Small [▶ Trailer] Pill
+                // 3. Metadata Row: Year • [ TV-MA ] • Duration / Seasons • [IMDb] Score
                 val movieDurationText = remember(anime.isMovie, anime.duration) {
                     val totalMins = anime.duration ?: 115
                     val hours = totalMins / 60
@@ -689,55 +689,6 @@ fun AnimeDetailsScreen(
                         malRating = anime.malRating
                     )
 
-                    Spacer(modifier = Modifier.weight(1f))
-
-                    // Compact "Trailer" Pill -> Plays Direct MP4 Trailer in-app when available, else YouTube
-                    Row(
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .height(28.dp)
-                            .pressScaleEffect(0.94f)
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = 0.08f))
-                            .hapticClickable {
-                                triggerHaptic()
-                                if (!anime.directTrailerUrl.isNullOrBlank()) {
-                                    showDirectTrailerDialog = true
-                                } else {
-                                    val ytUrl = if (!tmdbTrailerKey.isNullOrBlank()) {
-                                        "https://www.youtube.com/watch?v=$tmdbTrailerKey"
-                                    } else {
-                                        val query = android.net.Uri.encode("${anime.displayTitle} ${anime.seasonYear ?: ""} official trailer".trim())
-                                        "https://www.youtube.com/results?search_query=$query"
-                                    }
-                                    try {
-                                        val intent = android.content.Intent(
-                                            android.content.Intent.ACTION_VIEW,
-                                            android.net.Uri.parse(ytUrl)
-                                        )
-                                        context.startActivity(intent)
-                                    } catch (_: Exception) { }
-                                }
-                            }
-                            .padding(horizontal = 9.dp)
-                            .testTag("trailer_button"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayCircleOutline,
-                            contentDescription = "Watch Trailer",
-                            tint = themeColor,
-                            modifier = Modifier.size(13.5.dp)
-                        )
-                        Text(
-                            text = "Trailer",
-                            color = PureWhite,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = MazzardFontFamily
-                        )
-                    }
                 }
 
                 if (!directorNames.isNullOrBlank()) {

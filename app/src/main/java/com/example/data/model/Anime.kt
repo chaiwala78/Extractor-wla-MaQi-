@@ -52,12 +52,18 @@ data class Anime(
     val isPromo: Boolean = false,
     val promoClickUrl: String? = null,
     val badge: String? = null,
-    val directTrailerUrl: String? = null
+    val directTrailerUrl: String? = null,
+    val sourceSlug: String? = null,
+    val sourcePostId: Int? = null
 ) {
     val effectiveTmdbId: Int
         get() {
             if (tmdbId != null && tmdbId > 0) return tmdbId
-            return if (id >= 10_000_000) id - 10_000_000 else id
+            return when {
+                id >= 50_000_000 -> 0
+                id >= 10_000_000 -> id - 10_000_000
+                else -> id
+            }
         }
 
     val displayTitle: String
@@ -70,7 +76,7 @@ data class Anime(
         get() = status?.replace("_", " ")?.lowercase()?.replaceFirstChar { it.uppercase() } ?: "Unknown"
 
     val isMovie: Boolean
-        get() = if (!rawId.isNullOrBlank() || seasonsData != null) {
+        get() = if (!rawId.isNullOrBlank() || seasonsData != null || id >= 50_000_000) {
             status?.lowercase() == "movie"
         } else {
             status?.lowercase() == "movie" || id >= 10_000_000

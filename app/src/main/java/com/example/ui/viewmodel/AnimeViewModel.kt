@@ -206,8 +206,63 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     private val _hasMoreMostTrending = MutableStateFlow(true)
     val hasMoreMostTrending: StateFlow<Boolean> = _hasMoreMostTrending.asStateFlow()
 
+    private val _iconicCollections = MutableStateFlow<List<com.example.data.api.CuratedCollection>>(emptyList())
+    val iconicCollections: StateFlow<List<com.example.data.api.CuratedCollection>> = _iconicCollections.asStateFlow()
+
+    private val _becauseYouWatched = MutableStateFlow<Pair<String, List<Anime>>?>(null)
+    val becauseYouWatched: StateFlow<Pair<String, List<Anime>>?> = _becauseYouWatched.asStateFlow()
+
+    private val becauseYouWatchedCache = java.util.concurrent.ConcurrentHashMap<String, List<Anime>>()
+    private var lastBecauseYouWatchedKey: String? = null
+    private var becauseYouWatchedJob: kotlinx.coroutines.Job? = null
+    private var iconicCollectionsJob: kotlinx.coroutines.Job? = null
+
     private var mostTrendingPage = 0
     private var indianStarsJob: kotlinx.coroutines.Job? = null
+
+    // Star Detail screen states
+    private val _selectedStarDetail = MutableStateFlow<com.example.data.repository.StarDetailData?>(null)
+    val selectedStarDetail: StateFlow<com.example.data.repository.StarDetailData?> = _selectedStarDetail.asStateFlow()
+
+    private val _isLoadingStarDetail = MutableStateFlow(false)
+    val isLoadingStarDetail: StateFlow<Boolean> = _isLoadingStarDetail.asStateFlow()
+
+    private val _starDetailError = MutableStateFlow<String?>(null)
+    val starDetailError: StateFlow<String?> = _starDetailError.asStateFlow()
+
+    private var starDetailJob: kotlinx.coroutines.Job? = null
+
+    fun loadStarDetail(personId: Int) {
+        if (personId <= 0) {
+            _selectedStarDetail.value = null
+            _isLoadingStarDetail.value = false
+            _starDetailError.value = "Invalid star ID."
+            return
+        }
+        if (_selectedStarDetail.value?.id == personId && !_isLoadingStarDetail.value && _starDetailError.value == null) {
+            return
+        }
+        starDetailJob?.cancel()
+        starDetailJob = viewModelScope.launch {
+            _selectedStarDetail.value = null
+            _isLoadingStarDetail.value = true
+            _starDetailError.value = null
+            try {
+                val result = repository.getPersonDetails(personId)
+                if (result != null) {
+                    _selectedStarDetail.value = result
+                } else {
+                    _starDetailError.value = "Couldn't load details for this star. Please try again."
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.w("AnimeViewModel", "Error loading star detail ($personId): ${e.message}")
+                _starDetailError.value = "Couldn't load details for this star. Please try again."
+            } finally {
+                _isLoadingStarDetail.value = false
+            }
+        }
+    }
 
     // Details screen states
     private val _selectedAnimeDetails = MutableStateFlow<Anime?>(null)
@@ -261,6 +316,18 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _animeCategories = MutableStateFlow<Map<String, List<Anime>>>(emptyMap())
     val animeCategories: StateFlow<Map<String, List<Anime>>> = _animeCategories.asStateFlow()
+
+    // Zero-TMDB Hindi-First toggle: true = Verified Hindi Dub (MyDubList), false = All / Sub (AniList)
+    private val _animeHindiOnly = MutableStateFlow(true)
+    val animeHindiOnly: StateFlow<Boolean> = _animeHindiOnly.asStateFlow()
+
+    fun setAnimeHindiOnly(hindiOnly: Boolean) {
+        if (_animeHindiOnly.value == hindiOnly) return
+        _animeHindiOnly.value = hindiOnly
+        _animeFilterFeeds.value = emptyMap()
+        _selectedAnimeFilter.value = com.example.data.moviebox.AnimeFilterTab.ALL
+        loadAnimeCatalogData(forceRefresh = false)
+    }
 
     // All Animation / Anime grid for endless scroll (100% MovieBox paginated)
     private val _allAnimationAnime = MutableStateFlow<List<Anime>>(emptyList())
@@ -425,10 +492,13 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     else -> if (isAnimeSeriesCollection) "Adventure" else "Animation"
                 }
 
-                // Use TMDB & Anime Worker catalog (MovieBox API removed)
+                // Use Zero-TMDB AniList catalog for Anime collections
                 val liveMapped = if (isAnimeSeriesCollection) {
-                    animeCatalogRepository.searchAnime(query = "", genre = mappedGenre)
-                        .ifEmpty { repository.getTmdbAnimeSlide(page = 1) }
+                    animeCatalogRepository.searchAnimeRemote(
+                        query = "",
+                        genre = mappedGenre,
+                        hindiOnly = _animeHindiOnly.value
+                    ).ifEmpty { animeCatalogRepository.searchAnime(query = "", genre = mappedGenre) }
                 } else {
                     repository.getRankedMoviesByGenre(mappedGenre, page = 1)
                         .ifEmpty { animeCatalogRepository.getRankedAnimeMoviesByGenre(searchKey) }
@@ -486,42 +556,42 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadWorkerAnimeDetails(id: Int) {
         viewModelScope.launch {
+            if (com.example.data.anime.ToonWorldCatalogCache.isToonWorldId(id)) {
+                val twAnime = animeCatalogRepository.getToonWorldAnimeById(id)
+                _selectedWorkerAnime.value = twAnime
+                _workerDetailsError.value = if (twAnime == null) "Anime details could not be found." else null
+                _isLoadingWorkerDetails.value = false
+                _localWatchlistItem.value = null
+                if (twAnime != null) {
+                    checkLocalWatchlistStatus(id)
+                    val localSimilar = (_trendingAnime.value + _popularAnime.value + _animeCategories.value.values.flatten())
+                        .distinctBy { it.id }
+                        .filter { it.id != id }
+                        .take(18)
+                    _workerSimilarAnime.value = localSimilar
+                }
+                return@launch
+            }
             _isLoadingWorkerDetails.value = true
             _workerDetailsError.value = null
             _selectedWorkerAnime.value = null
             _localWatchlistItem.value = null
             try {
-                // 1. Strictly look up authentic Anime from the Worker catalog FIRST
-                animeCatalogRepository.ensureCatalogLoaded()
-                var workerItem = animeCatalogRepository.getAnimeDetails(id)
-                if (workerItem == null) {
-                    val all = animeCatalogRepository.getAnimeCatalogFlow().first()
-                    workerItem = all.find { it.id == id }
-                }
+                // 1. Primary Zero-TMDB source: AniList GraphQL + api.ani.zip mappings (tmdbId, imdbId, episodes)
+                val aniDetails = animeCatalogRepository.getAnimeDetailsWithMappings(id)
 
-                // If found in Worker catalog, workerItem is the authoritative source of truth.
-                val finalAnime: Anime? = if (workerItem != null) {
-                    workerItem
-                } else {
-                    // Fallback only if item is not in worker catalog (e.g. legacy TMDB ID)
-                    val tmdbItem = repository.getAnimeDetails(id)
-                    if (tmdbItem != null) {
-                        val resolvedTmdb = if (tmdbItem.id >= 10_000_000) tmdbItem.id - 10_000_000 else tmdbItem.id
-                        tmdbItem.copy(
-                            id = id,
-                            tmdbId = resolvedTmdb,
-                            rawId = resolvedTmdb.toString()
-                        )
-                    } else null
-                }
+                // 2. Fallback strictly to local Ani catalog cache (zero TMDB calls)
+                val finalAnime: Anime? = aniDetails
+                    ?: animeCatalogRepository.getAnimeDetails(id)
+                    ?: _allAnimationAnime.value.find { it.id == id }
+                    ?: _trendingAnime.value.find { it.id == id }
 
                 _selectedWorkerAnime.value = finalAnime
                 if (finalAnime == null) {
                     _workerDetailsError.value = "Anime details could not be found."
                 } else {
                     checkLocalWatchlistStatus(id)
-                    // Strictly fetch "You May Also Like" from Ani Worker / JSON catalog.
-                    // ZERO calls to TMDB or AniList API.
+                    // Recommendations from AniList GraphQL / local pool (zero TMDB calls)
                     val workerSimilar = animeCatalogRepository.getSimilarAnime(finalAnime, limit = 18)
                     _workerSimilarAnime.value = if (workerSimilar.isNotEmpty()) {
                         workerSimilar
@@ -598,8 +668,13 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                         _animeSearchSuggestions.value = localMatches
                     } else {
                         val workerMatches = animeCatalogRepository.searchAnime(query = query.trim())
-                        val tmdbMatches = if (workerMatches.size < 4) repository.searchTmdbAnime(query.trim()) else emptyList()
-                        _animeSearchSuggestions.value = (localMatches + workerMatches + tmdbMatches).distinctBy { it.id }.take(6)
+                        val aniListMatches = if (workerMatches.size < 4) {
+                            animeCatalogRepository.searchAnimeRemote(
+                                query = query.trim(),
+                                hindiOnly = _animeHindiOnly.value
+                            )
+                        } else emptyList()
+                        _animeSearchSuggestions.value = (localMatches + workerMatches + aniListMatches).distinctBy { it.id }.take(6)
                     }
                 } catch (e: Exception) {
                     _animeSearchSuggestions.value = emptyList()
@@ -640,12 +715,17 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         _isLoadingAnimeSearch.value = true
         try {
             val rawResults = if (query.isBlank() && effectiveGenre != null) {
-                animeCatalogRepository.searchAnime(query = "", genre = effectiveGenre)
-                    .ifEmpty {
-                        (_trendingAnime.value + _popularAnime.value + _allAnimationAnime.value)
-                            .distinctBy { it.id }
-                            .filter { it.genres?.any { g -> g.contains(effectiveGenre, ignoreCase = true) } == true }
-                    }
+                animeCatalogRepository.searchAnimeRemote(
+                    query = "",
+                    genre = effectiveGenre,
+                    hindiOnly = _animeHindiOnly.value
+                ).ifEmpty {
+                    animeCatalogRepository.searchAnime(query = "", genre = effectiveGenre)
+                }.ifEmpty {
+                    (_trendingAnime.value + _popularAnime.value + _allAnimationAnime.value)
+                        .distinctBy { it.id }
+                        .filter { it.genres?.any { g -> g.contains(effectiveGenre, ignoreCase = true) } == true }
+                }
             } else {
                 val localPool = (_trendingAnime.value + _popularAnime.value + _allAnimationAnime.value + _animeCategories.value.values.flatten())
                     .distinctBy { it.id }
@@ -655,10 +735,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     matchesQuery && matchesGenre
                 }
                 val workerHits = animeCatalogRepository.searchAnime(query = query.trim(), genre = effectiveGenre)
-                val tmdbHits = if ((localHits + workerHits).size < 6 && query.isNotBlank()) {
-                    repository.searchTmdbAnime(query.trim())
+                val aniListHits = if (query.isNotBlank()) {
+                    animeCatalogRepository.searchAnimeRemote(
+                        query = query.trim(),
+                        genre = effectiveGenre,
+                        hindiOnly = false // Search full AniList catalog when user explicitly types a query
+                    )
                 } else emptyList()
-                (localHits + workerHits + tmdbHits).distinctBy { it.id }
+                (aniListHits + localHits + workerHits).distinctBy { it.id }
             }
 
             val sortedResults = when (sort) {
@@ -798,24 +882,252 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         page: Int
     ): List<Anime> {
         val lower = title.trim().lowercase()
+        if (lower.startsWith("because you watched")) {
+            return if (page == 1) _becauseYouWatched.value?.second.orEmpty() else emptyList()
+        }
+
+        val activeEp = _seeAllEndpoint.value?.trim()
+            ?.takeIf { it.isNotBlank() && !it.startsWith("tmdb://", ignoreCase = true) }
+        val resolvedFromBuilder = com.example.data.repository.TmdbHomeFeedBuilder.resolveEndpointForTitle(
+            title = title,
+            isTvContext = _selectedHomeCategory.value == com.example.data.moviebox.HomeCategoryTab.SERIES
+        )
+
+        val targetEp = activeEp ?: resolvedFromBuilder?.first
+        val forceType = resolvedFromBuilder?.second ?: when {
+            targetEp?.startsWith("discover/tv") == true || targetEp?.startsWith("tv/") == true -> "tv"
+            targetEp?.startsWith("discover/movie") == true || targetEp?.startsWith("movie/") == true -> "movie"
+            else -> null
+        }
+
+        if (!targetEp.isNullOrBlank()) {
+            val cleaned = targetEp
+                .removePrefix("/api/tmdb/")
+                .removePrefix("api/tmdb/")
+                .removePrefix("/3/")
+                .removePrefix("3/")
+                .removePrefix("/")
+                .replace(Regex("([?&])page=\\d+"), "")
+                .trimEnd('?', '&')
+            val sep = if (cleaned.contains('?')) '&' else '?'
+            val paged = "$cleaned${sep}page=$page"
+            val result = repository.fetchTmdbEndpoint(paged, forceMediaType = forceType)
+                .filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
+            if (result.isNotEmpty() || page > 1) {
+                return result
+            }
+        }
+
         return when {
             lower.contains("popular movie") || lower.contains("top movie") || lower == "movies" || lower.contains("cinema") ->
-                repository.getPopularMovies(page = page)
+                repository.getPopularMovies(page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
             lower.contains("popular series") || lower.contains("top series") || lower.contains("trending tv") || lower == "series" ->
-                repository.getPopularTvShows(page = page)
-            lower.contains("action") -> repository.getRankedMoviesByGenre("Action", page = page)
-            lower.contains("horror") -> repository.getRankedMoviesByGenre("Horror", page = page)
-            lower.contains("romance") -> repository.getRankedMoviesByGenre("Romance", page = page)
-            lower.contains("comedy") -> repository.getRankedMoviesByGenre("Comedy", page = page)
-            lower.contains("fantasy") -> repository.getRankedMoviesByGenre("Fantasy", page = page)
-            lower.contains("sci-fi") || lower.contains("scifi") -> repository.getRankedMoviesByGenre("Sci-Fi", page = page)
-            lower.contains("thriller") || lower.contains("crime") -> repository.getRankedMoviesByGenre("Thriller", page = page)
+                repository.getPopularTvShows(page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
+            lower.contains("action") -> repository.getRankedMoviesByGenre("Action", page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
+            lower.contains("horror") -> repository.getRankedMoviesByGenre("Horror", page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
+            lower.contains("romance") -> repository.getRankedMoviesByGenre("Romance", page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
+            lower.contains("comedy") -> repository.getRankedMoviesByGenre("Comedy", page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
+            lower.contains("fantasy") -> repository.getRankedMoviesByGenre("Fantasy", page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
+            lower.contains("sci-fi") || lower.contains("scifi") -> repository.getRankedMoviesByGenre("Sci-Fi", page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
+            lower.contains("thriller") || lower.contains("crime") -> repository.getRankedMoviesByGenre("Thriller", page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
             lower.contains("anime") || lower.contains("crunchyroll") -> repository.getTmdbAnimeSlide(page = page)
-            lower.contains("top 10") || lower.contains("trending") -> repository.getTrendingAllWeek(page = page)
+            lower.contains("top 10") || lower.contains("trending") -> repository.getTrendingAllDay(page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
             else -> {
                 val fromCat = repository.getHomeCategory(title, page = page)
-                if (fromCat.isNotEmpty()) fromCat else repository.getTrendingAllDay(page = page)
+                if (fromCat.isNotEmpty()) fromCat else repository.getTrendingAllDay(page = page).filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
             }
+        }
+    }
+
+    // ToonWorld 7-Channel Grid states (disk-cached + WP REST pagination, ZERO TMDB)
+    private val _channelTitle = MutableStateFlow("")
+    val channelTitle: StateFlow<String> = _channelTitle.asStateFlow()
+
+    private val _channelItems = MutableStateFlow<List<Anime>>(emptyList())
+    val channelItems: StateFlow<List<Anime>> = _channelItems.asStateFlow()
+
+    private val _channelIsLoading = MutableStateFlow(false)
+    val channelIsLoading: StateFlow<Boolean> = _channelIsLoading.asStateFlow()
+
+    private val _channelIsLoadingMore = MutableStateFlow(false)
+    val channelIsLoadingMore: StateFlow<Boolean> = _channelIsLoadingMore.asStateFlow()
+
+    private val _channelHasMore = MutableStateFlow(true)
+    val channelHasMore: StateFlow<Boolean> = _channelHasMore.asStateFlow()
+
+    private val _channelError = MutableStateFlow<String?>(null)
+    val channelError: StateFlow<String?> = _channelError.asStateFlow()
+
+    private var activeChannelCategoryId: Int = -1
+    private var activeChannelPage: Int = 1
+    private var activeChannelTotalPages: Int = 1
+    private var channelJob: kotlinx.coroutines.Job? = null
+
+    fun loadToonWorldChannel(categoryId: Int, title: String, forceRefresh: Boolean = false) {
+        if (categoryId <= 0) return
+
+        val isSameChannel = activeChannelCategoryId == categoryId && _channelItems.value.isNotEmpty()
+        activeChannelCategoryId = categoryId
+        _channelTitle.value = title
+        _channelError.value = null
+        channelJob?.cancel()
+
+        // Legacy fallback for any old ToonWorld category ID
+        val cachedSnap = animeCatalogRepository.peekToonWorldCategorySnapshot(categoryId)
+        if (cachedSnap != null && cachedSnap.posts.isNotEmpty()) {
+            val cachedAnime = with(com.example.data.anime.ToonWorldCatalogCache) {
+                cachedSnap.posts.map { it.toAnime() }.distinctBy { it.id }
+            }
+            _channelItems.value = cachedAnime
+            activeChannelPage = 1
+            activeChannelTotalPages = cachedSnap.totalPages.coerceAtLeast(1)
+            _channelHasMore.value = activeChannelPage < activeChannelTotalPages
+            _channelIsLoading.value = false
+            if (!forceRefresh && !cachedSnap.isStale()) {
+                return
+            }
+        } else if (!isSameChannel) {
+            _channelItems.value = emptyList()
+            _channelIsLoading.value = true
+            activeChannelPage = 1
+            activeChannelTotalPages = 1
+            _channelHasMore.value = true
+        }
+
+        channelJob = viewModelScope.launch {
+            try {
+                if (cachedSnap == null || cachedSnap.posts.isEmpty()) {
+                    _channelIsLoading.value = true
+                }
+                val res = animeCatalogRepository.fetchToonWorldCategoryPage(
+                    categoryId = categoryId,
+                    page = 1,
+                    forceRefresh = forceRefresh || cachedSnap?.isStale() == true
+                )
+                if (activeChannelCategoryId != categoryId) return@launch
+                if (res.posts.isNotEmpty()) {
+                    val freshAnime = with(com.example.data.anime.ToonWorldCatalogCache) {
+                        res.posts.map { it.toAnime() }.distinctBy { it.id }
+                    }
+                    _channelItems.value = freshAnime
+                    activeChannelPage = 1
+                    activeChannelTotalPages = res.totalPages.coerceAtLeast(1)
+                    _channelHasMore.value = activeChannelPage < activeChannelTotalPages
+                    _channelError.value = null
+                } else if (_channelItems.value.isEmpty()) {
+                    _channelError.value = res.error ?: "No Hindi titles found for $title right now."
+                    _channelHasMore.value = false
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Loge("AnimeViewModel", "Error loading channel $title ($categoryId)", e)
+                if (_channelItems.value.isEmpty()) {
+                    _channelError.value = "Unable to load $title. Check your connection and retry."
+                }
+            } finally {
+                if (activeChannelCategoryId == categoryId) {
+                    _channelIsLoading.value = false
+                }
+            }
+        }
+    }
+
+    fun loadMoreToonWorldChannel() {
+        val catId = activeChannelCategoryId
+        if (catId <= 0 || _channelIsLoading.value || _channelIsLoadingMore.value || !_channelHasMore.value) return
+        val nextPage = activeChannelPage + 1
+        _channelIsLoadingMore.value = true
+        _channelError.value = null
+        channelJob = viewModelScope.launch {
+            try {
+                val res = animeCatalogRepository.fetchToonWorldCategoryPage(
+                    categoryId = catId,
+                    page = nextPage,
+                    forceRefresh = false
+                )
+                if (activeChannelCategoryId != catId) return@launch
+                if (res.posts.isNotEmpty()) {
+                    val newAnime = with(com.example.data.anime.ToonWorldCatalogCache) {
+                        res.posts.map { it.toAnime() }
+                    }
+                    _channelItems.value = (_channelItems.value + newAnime).distinctBy { it.id }
+                    activeChannelPage = nextPage
+                    activeChannelTotalPages = res.totalPages.coerceAtLeast(nextPage)
+                    _channelHasMore.value = nextPage < activeChannelTotalPages
+                } else {
+                    _channelHasMore.value = false
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Loge("AnimeViewModel", "Error loading more for channel $catId", e)
+                _channelError.value = "Failed to load more titles. Tap Retry."
+            } finally {
+                if (activeChannelCategoryId == catId) {
+                    _channelIsLoadingMore.value = false
+                }
+            }
+        }
+    }
+
+    private suspend fun fetchSeeAllAnimeZeroTmdb(title: String, page: Int): List<Anime> {
+        val twSearchSpec = com.example.data.anime.ToonWorldCatalogCache.searchSpecForShelfTitle(title)
+        if (twSearchSpec != null) {
+            val res = animeCatalogRepository.fetchToonWorldSearchPage(
+                cacheKey = twSearchSpec.cacheKey,
+                categoryId = twSearchSpec.categoryId,
+                searchQuery = twSearchSpec.searchQuery,
+                page = page,
+                forceRefresh = false
+            )
+            return with(com.example.data.anime.ToonWorldCatalogCache) {
+                res.posts.map { it.toAnime() }.distinctBy { it.id }
+            }
+        }
+        val twCatId = com.example.data.anime.ToonWorldCatalogCache.categoryIdForShelfTitle(title)
+        if (twCatId != null) {
+            val res = animeCatalogRepository.fetchToonWorldCategoryPage(
+                categoryId = twCatId,
+                page = page,
+                forceRefresh = false
+            )
+            return with(com.example.data.anime.ToonWorldCatalogCache) {
+                res.posts.map { it.toAnime() }.distinctBy { it.id }
+            }
+        }
+        val t = title.lowercase()
+        if (t.contains("masterpieces")) {
+            return if (page == 1) {
+                val localPool = (_trendingAnime.value + _popularAnime.value + _animeCategories.value.values.flatten() + _allAnimationAnime.value)
+                    .distinctBy { it.id }
+                val studioClean = title.replace("Masterpieces", "", ignoreCase = true).trim()
+                val matches = com.example.data.model.anime.AnimeCuratedSections.getStudioAnime(studioClean, localPool)
+                matches.ifEmpty { animeCatalogRepository.getAllAnimeByCategory(title) }
+            } else {
+                emptyList()
+            }
+        }
+        val hindiOnly = _animeHindiOnly.value
+        val isMovieShelf = t.contains("movie")
+        val (genre, sort) = when {
+            t.contains("latest") || t.contains("releasing") || t.contains("new") -> null to "START_DATE_DESC"
+            t.contains("trending") -> null to "TRENDING_DESC"
+            t.contains("top rated") || t.contains("classic") -> null to "SCORE_DESC"
+            t.contains("action") || t.contains("shonen") -> "Action" to "POPULARITY_DESC"
+            t.contains("fantasy") || t.contains("isekai") -> "Fantasy" to "POPULARITY_DESC"
+            t.contains("romance") || t.contains("comedy") -> "Romance" to "POPULARITY_DESC"
+            else -> null to "POPULARITY_DESC"
+        }
+        return animeCatalogRepository.fetchFilteredAnimeRemote(
+            genre = genre,
+            format = if (isMovieShelf) "MOVIE" else null,
+            sort = sort,
+            page = page,
+            perPage = 24,
+            hindiOnly = hindiOnly
+        ).ifEmpty {
+            animeCatalogRepository.getAnimeByCategory(title, page = page)
         }
     }
 
@@ -830,8 +1142,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val nextPage = _seeAllCurrentPage.value + 1
                 val nextItems = if (isAnime) {
-                    animeCatalogRepository.getAnimeByCategory(title, page = nextPage)
-                        .ifEmpty { repository.getTmdbAnimeSlide(page = nextPage) }
+                    fetchSeeAllAnimeZeroTmdb(title = title, page = nextPage)
                 } else {
                     fetchSeeAllHomeAnime(title = title, page = nextPage)
                 }
@@ -863,9 +1174,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val refreshedItems = if (isAnime) {
                     val existing = _animeCategories.value[title].orEmpty()
-                    val remote = animeCatalogRepository.getAnimeByCategory(title, page = 1)
-                        .ifEmpty { repository.getTmdbAnimeSlide(page = 1) }
-                    (existing + remote).distinctBy { it.id }.ifEmpty { _trendingAnime.value }
+                    val remote = fetchSeeAllAnimeZeroTmdb(title = title, page = 1)
+                    (remote + existing).distinctBy { it.id }.ifEmpty { _trendingAnime.value }
                 } else {
                     val isOttScreen = isOfficialMovieBoxOttPlatform(title) || isMappedCustomOttPlatform(title)
                     val existingShelf = if (isOttScreen) emptyList() else _homeCategories.value[title].orEmpty()
@@ -957,8 +1267,11 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        // Instant zero-latency pre-seed from already loaded India Home shelves (hub tabs only)
-        if (!tab.isLanguageCatalogTab) {
+        // Movies and TV Series tabs lazy-load their exact curated shelves only when opened
+        if (!tab.isLanguageCatalogTab &&
+            tab != com.example.data.moviebox.HomeCategoryTab.MOVIES &&
+            tab != com.example.data.moviebox.HomeCategoryTab.SERIES
+        ) {
             val preseeded = findPreseededHomeItems(tab)
             if (preseeded.isNotEmpty() && existing == null) {
                 val seedShelves = linkedMapOf<String, List<Anime>>()
@@ -1125,6 +1438,40 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
+                if (tab == com.example.data.moviebox.HomeCategoryTab.MOVIES && page == 1) {
+                    val tabFeed = com.example.data.repository.TmdbHomeFeedBuilder.fetchMoviesTab(repository)
+                    updateHomeCategoryFeed(tab) { state ->
+                        state.copy(
+                            heroItems = tabFeed.heroItems,
+                            shelves = tabFeed.shelves,
+                            items = tabFeed.combinedItems,
+                            currentPage = 1,
+                            hasMore = false,
+                            isLoading = false,
+                            isLoadingMore = false,
+                            errorMessage = if (tabFeed.shelves.isEmpty()) "No Movies available right now." else null
+                        )
+                    }
+                    return@launch
+                }
+
+                if (tab == com.example.data.moviebox.HomeCategoryTab.SERIES && page == 1 && !current.tvFilter.hasActiveFilter) {
+                    val tabFeed = com.example.data.repository.TmdbHomeFeedBuilder.fetchSeriesTab(repository)
+                    updateHomeCategoryFeed(tab) { state ->
+                        state.copy(
+                            heroItems = tabFeed.heroItems,
+                            shelves = tabFeed.shelves,
+                            items = tabFeed.combinedItems,
+                            currentPage = 1,
+                            hasMore = false,
+                            isLoading = false,
+                            isLoadingMore = false,
+                            errorMessage = if (tabFeed.shelves.isEmpty()) "No TV Series available right now." else null
+                        )
+                    }
+                    return@launch
+                }
+
                 // Backed by TMDB / AnimeCatalogRepository (MovieBox API removed)
                 val pool = when (tab) {
                     com.example.data.moviebox.HomeCategoryTab.MOVIES -> repository.getPopularMovies(page = page)
@@ -1163,7 +1510,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     (current.items + filtered).distinctBy { it.id }
                 }
                 val shelvesMap = if (page == 1 && !tab.isLanguageCatalogTab && mergedItems.isNotEmpty()) {
-                    linkedMapOf(tab.label to mergedItems.take(18))
+                    linkedMapOf(tab.label to mergedItems.take(12))
                 } else current.shelves
                 val heroList = if (page == 1 && tab.hasHeroBanner && mergedItems.isNotEmpty()) {
                     mergedItems.take(6)
@@ -1230,7 +1577,14 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val nextPage = animeAllGridPage + 1
-                val mapped = repository.getTmdbAnimeSlide(page = nextPage)
+                val mapped = animeCatalogRepository.fetchFilteredAnimeRemote(
+                    genre = null,
+                    format = null,
+                    sort = "POPULARITY_DESC",
+                    page = nextPage,
+                    perPage = 24,
+                    hindiOnly = _animeHindiOnly.value
+                )
                 if (mapped.isNotEmpty()) {
                     _allAnimationAnime.value = (_allAnimationAnime.value + mapped).distinctBy { it.id }
                     animeAllGridPage = nextPage
@@ -1274,13 +1628,26 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
-                val genreQuery = tab.genre
-                val mapped = if (!genreQuery.isNullOrBlank()) {
-                    animeCatalogRepository.searchAnime(query = "", genre = genreQuery)
-                        .ifEmpty { repository.getTmdbAnimeSlide(page = page) }
-                } else {
-                    repository.getTmdbAnimeSlide(page = page)
-                        .ifEmpty { animeCatalogRepository.getTrendingAnime(30) }
+                val mappedSort = when (tab) {
+                    com.example.data.moviebox.AnimeFilterTab.TOP_ANIME -> "TRENDING_DESC"
+                    com.example.data.moviebox.AnimeFilterTab.LATEST -> "START_DATE_DESC"
+                    else -> "POPULARITY_DESC"
+                }
+                val isMovieTab = tab.classify?.contains("Movie", ignoreCase = true) == true ||
+                    tab.label.contains("Movie", ignoreCase = true)
+                val mapped = animeCatalogRepository.fetchFilteredAnimeRemote(
+                    genre = tab.genre,
+                    format = if (isMovieTab) "MOVIE" else null,
+                    sort = mappedSort,
+                    page = page,
+                    perPage = 24,
+                    hindiOnly = _animeHindiOnly.value
+                ).ifEmpty {
+                    if (!tab.genre.isNullOrBlank()) {
+                        animeCatalogRepository.searchAnime(query = "", genre = tab.genre)
+                    } else {
+                        animeCatalogRepository.getTrendingAnime(30)
+                    }
                 }
                 updateAnimeFilterFeed(tab) { state ->
                     val seed = if (replace) tab.shelfKey?.let { _animeCategories.value[it] }.orEmpty() else state.items
@@ -1325,7 +1692,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun loadAnimeCatalogData(forceRefresh: Boolean = false) {
         viewModelScope.launch {
-            if (_trendingAnime.value.isEmpty()) {
+            if (_trendingAnime.value.isEmpty() || forceRefresh) {
                 _isLoadingAnime.value = true
             }
             _animeError.value = null
@@ -1335,38 +1702,43 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // Load Anime Hub from AnimeCatalogRepository + TMDB Animation fallback (MovieBox API removed)
-                if (forceRefresh) {
-                    animeCatalogRepository.refreshFromNetwork()
-                } else {
-                    animeCatalogRepository.ensureCatalogLoaded()
-                }
-                val workerTrending = animeCatalogRepository.getTrendingAnime(30)
-                val workerPopular = animeCatalogRepository.getPopularAnime(30)
-                val workerCats = animeCatalogRepository.getAnimeCategories()
-                val workerAll = animeCatalogRepository.getAllAnimationAnime()
-                val tmdbSlide = repository.getTmdbAnimeSlide(page = 1)
+                val hindiOnly = _animeHindiOnly.value
 
-                val shelves = linkedMapOf<String, List<Anime>>()
-                shelves.putAll(workerCats)
-                if (tmdbSlide.isNotEmpty() && shelves.isEmpty()) {
-                    shelves["Trending Now"] = tmdbSlide
+                // Pure Zero-TMDB, zero-scraping catalog: MyDubList + AniList GraphQL (Kitsu fallback)
+                val shelves = if (hindiOnly) {
+                    animeCatalogRepository.loadHindiShelves(forceRefresh = forceRefresh)
+                } else {
+                    animeCatalogRepository.loadAllShelves(forceRefresh = forceRefresh)
                 }
-                val allPool = (workerAll + tmdbSlide + homeSeededTopAnime).distinctBy { it.id }
+
+                val trendingKey = if (hindiOnly) "Trending Hindi Anime" else "Trending Now"
+                val latestKey = if (hindiOnly) "Latest Hindi Releases" else "Latest Releases"
+                val shelfTrending = shelves[trendingKey].orEmpty()
+                val shelfLatest = shelves[latestKey].orEmpty()
+                val flattened = shelves.values.flatten().distinctBy { it.id }
+
+                val fallbackPool = if (flattened.isEmpty()) {
+                    animeCatalogRepository.getAllAnimationAnime()
+                } else {
+                    emptyList()
+                }
+                val allPool = flattened.ifEmpty { fallbackPool }
 
                 if (allPool.isNotEmpty()) {
-                    _trendingAnime.value = workerTrending.ifEmpty { tmdbSlide }.ifEmpty { allPool.take(24) }
-                    _popularAnime.value = workerPopular.ifEmpty { allPool.drop(6).take(24) }
-                    _featuredAnime.value = _trendingAnime.value.firstOrNull()
+                    // Hero Carousel strictly uses crisp HD banners from MyDubList + AniList
+                    val heroCandidates = shelfTrending.ifEmpty { shelfLatest }.ifEmpty { allPool }
+                    _trendingAnime.value = heroCandidates.take(6)
+                    _popularAnime.value = shelfLatest.ifEmpty { heroCandidates.drop(4).take(12).ifEmpty { heroCandidates.take(12) } }
+                    _featuredAnime.value = heroCandidates.firstOrNull()
                     _animeCategories.value = shelves
                     _allAnimationAnime.value = allPool
+                    _tmdbAnimeList.value = emptyList() // Strict Zero-TMDB for Anime tab
                     animeAllGridPage = 1
                     animeAllGridHasMore = true
                     _animeError.value = null
                 } else if (_trendingAnime.value.isEmpty()) {
                     _animeError.value = "Unable to load Anime catalog. Check your connection and tap Retry."
                 }
-                _tmdbAnimeList.value = tmdbSlide
             } catch (e: Exception) {
                 Loge("AnimeViewModel", "Error loading anime catalog", e)
                 if (_trendingAnime.value.isEmpty()) {
@@ -1414,6 +1786,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
 
         monitorNetworkStatus()
         loadHomeScreenData()
+        observeBecauseYouWatched()
         loadAnimeCatalogData()
         loadSearchDiscoveryData()
         listenToCustomConfigs()
@@ -1434,8 +1807,64 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Instantly hydrates Home from persistent TMDB disk cache (skips legacy MovieBox cache so
-     * Home Screen strictly serves TMDB data).
+     * Observes Continue Watching and loads personalized TMDB recommendations strictly
+     * once per last-watched TMDB ID (cached in ViewModel RAM; hides cleanly if empty).
+     */
+    private fun observeBecauseYouWatched() {
+        viewModelScope.launch {
+            repository.continueWatchingList.collectLatest { list ->
+                val lastValid = list
+                    .filter { !it.isAnime && it.animeId > 0 }
+                    .maxByOrNull { it.lastWatchedAt }
+
+                if (lastValid == null) {
+                    lastBecauseYouWatchedKey = null
+                    _becauseYouWatched.value = null
+                    return@collectLatest
+                }
+
+                val isMovie = lastValid.animeId >= 10_000_000
+                val tmdbId = if (isMovie) lastValid.animeId - 10_000_000 else lastValid.animeId
+                if (tmdbId <= 0) {
+                    lastBecauseYouWatchedKey = null
+                    _becauseYouWatched.value = null
+                    return@collectLatest
+                }
+
+                val cacheKey = "${if (isMovie) "movie" else "tv"}_$tmdbId"
+                val title = "Because You Watched ${lastValid.title}"
+
+                val cached = becauseYouWatchedCache[cacheKey]
+                if (cached != null) {
+                    lastBecauseYouWatchedKey = cacheKey
+                    _becauseYouWatched.value = if (cached.isNotEmpty()) title to cached else null
+                    return@collectLatest
+                }
+
+                if (cacheKey == lastBecauseYouWatchedKey && becauseYouWatchedJob?.isActive == true) {
+                    return@collectLatest
+                }
+                lastBecauseYouWatchedKey = cacheKey
+                becauseYouWatchedJob?.cancel()
+                becauseYouWatchedJob = viewModelScope.launch {
+                    val recs = if (isOffline.value) {
+                        emptyList()
+                    } else {
+                        repository.getTmdbRecommendations(tmdbId = tmdbId, isMovie = isMovie)
+                            .filter(com.example.data.repository.TmdbHomeFeedBuilder::isLiveAction)
+                            .distinctBy { it.id }
+                    }
+                    becauseYouWatchedCache[cacheKey] = recs
+                    if (lastBecauseYouWatchedKey == cacheKey) {
+                        _becauseYouWatched.value = if (recs.isNotEmpty()) title to recs else null
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Instantly hydrates Home from persistent TMDB v2 disk cache (rejects legacy 16-shelf caches).
      */
     private fun hydrateFromLocalCache() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -1444,14 +1873,17 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 val isTmdbCache = cachedHome != null &&
                     com.example.data.repository.TmdbHomeFeedBuilder.isTmdbHomeCache(
                         items = cachedHome.trendingHome + cachedHome.heroItems,
-                        categories = cachedHome.homeCategories
+                        categories = cachedHome.homeCategories,
+                        cacheVersion = cachedHome.cacheVersion
                     )
                 if (isTmdbCache && cachedHome != null) {
                     val rebuiltSections = cachedHome.homeCategories.keys.mapIndexed { idx, title ->
+                        val resolvedEp = com.example.data.repository.TmdbHomeFeedBuilder.resolveEndpointForTitle(title)?.first
+                            ?: "tmdb://cached/$idx"
                         com.example.data.api.DynamicHomeSection(
                             id = "tmdb_cached_$idx",
                             title = title,
-                            endpoint = "tmdb://cached/$idx",
+                            endpoint = resolvedEp,
                             badge = if (title.contains("Top 10", ignoreCase = true)) "TOP 10" else null,
                             show_crown = title.contains("Top 10", ignoreCase = true) || title.contains("Top Rated", ignoreCase = true),
                             card_type = "STANDARD",
@@ -1467,16 +1899,12 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     _homeCategories.value = cachedHome.homeCategories
                     _homeSections.value = rebuiltSections
                     _indianStars.value = emptyList()
+                    if (cachedHome.iconicCollections.isNotEmpty()) {
+                        _iconicCollections.value = cachedHome.iconicCollections
+                    }
                     if (cachedHome.heroItems.isNotEmpty()) {
                         _heroItems.value = cachedHome.heroItems
                     }
-                    applyTmdbInteractiveShelves(
-                        categories = cachedHome.homeCategories,
-                        heroItems = cachedHome.heroItems,
-                        trendingHome = cachedHome.trendingHome,
-                        popularMovies = cachedHome.popularMovies,
-                        popularTvShows = cachedTv
-                    )
                     _isLoadingHome.value = false
                 }
             } catch (e: Exception) {
@@ -1646,7 +2074,7 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // Fetch 100% TMDB Home catalog via dual-node Cloudflare Worker proxy
+                // Fetch fast All Tab TMDB catalog (~8 parallel calls; Movies & TV lazy-load on tab open)
                 val feed = com.example.data.repository.TmdbHomeFeedBuilder.fetchHomeFeed(repository)
 
                 if (feed.trendingHome.isNotEmpty() || feed.categories.isNotEmpty()) {
@@ -1658,14 +2086,8 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     _homeCategories.value = feed.categories
                     _tabbedMovieShelves.value = feed.movieSubTabs
                     _tabbedSeriesShelves.value = feed.seriesSubTabs
-                    _indianStars.value = emptyList()
+                    _indianStars.value = feed.trendingStars
                     _homeError.value = null
-
-                    if (feed.mostTrendingSeed.isNotEmpty()) {
-                        _mostTrendingGridItems.value = feed.mostTrendingSeed
-                        mostTrendingPage = 1
-                        _hasMoreMostTrending.value = true
-                    }
 
                     homeContentCache.saveToDisk(
                         com.example.data.local.HomeCachedData(
@@ -1673,9 +2095,15 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                             popularMovies = feed.popularMovies,
                             homeCategories = feed.categories,
                             heroItems = feed.heroItems,
+                            iconicCollections = _iconicCollections.value,
+                            cacheVersion = com.example.data.repository.TmdbHomeFeedBuilder.HOME_CACHE_VERSION,
                             timestamp = System.currentTimeMillis()
                         )
                     )
+
+                    if (_iconicCollections.value.isEmpty()) {
+                        loadIconicCollectionsAsync(forceReload = false)
+                    }
                 } else if (_trendingHome.value.isEmpty() && _homeCategories.value.isEmpty()) {
                     _homeError.value = "Unable to load TMDB catalog. Tap to retry."
                 }
@@ -1686,6 +2114,34 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } finally {
                 _isLoadingHome.value = false
+            }
+        }
+    }
+
+    private fun loadIconicCollectionsAsync(forceReload: Boolean) {
+        if (!forceReload && (_iconicCollections.value.isNotEmpty() || iconicCollectionsJob?.isActive == true)) {
+            return
+        }
+        iconicCollectionsJob?.cancel()
+        iconicCollectionsJob = viewModelScope.launch {
+            try {
+                val collections = com.example.data.repository.TmdbHomeFeedBuilder.fetchIconicCollections(repository)
+                if (collections.isNotEmpty()) {
+                    _iconicCollections.value = collections
+                    homeContentCache.saveToDisk(
+                        com.example.data.local.HomeCachedData(
+                            trendingHome = _trendingHome.value,
+                            popularMovies = _popularMovies.value,
+                            homeCategories = _homeCategories.value,
+                            heroItems = _heroItems.value,
+                            iconicCollections = collections,
+                            cacheVersion = com.example.data.repository.TmdbHomeFeedBuilder.HOME_CACHE_VERSION,
+                            timestamp = System.currentTimeMillis()
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                Log.w("AnimeViewModel", "Iconic collections fetch failed: ${e.message}")
             }
         }
     }
@@ -1707,15 +2163,10 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                     _homeCategories.value = feed.categories
                     _tabbedMovieShelves.value = feed.movieSubTabs
                     _tabbedSeriesShelves.value = feed.seriesSubTabs
-                    _indianStars.value = emptyList()
+                    _indianStars.value = feed.trendingStars
                     _homeError.value = null
                     genreWebseriesCache.clear()
-
-                    if (feed.mostTrendingSeed.isNotEmpty()) {
-                        _mostTrendingGridItems.value = feed.mostTrendingSeed
-                        mostTrendingPage = 1
-                        _hasMoreMostTrending.value = true
-                    }
+                    becauseYouWatchedCache.clear()
 
                     homeContentCache.saveToDisk(
                         com.example.data.local.HomeCachedData(
@@ -1723,9 +2174,13 @@ class AnimeViewModel(application: Application) : AndroidViewModel(application) {
                             popularMovies = feed.popularMovies,
                             homeCategories = feed.categories,
                             heroItems = feed.heroItems,
+                            iconicCollections = _iconicCollections.value,
+                            cacheVersion = com.example.data.repository.TmdbHomeFeedBuilder.HOME_CACHE_VERSION,
                             timestamp = System.currentTimeMillis()
                         )
                     )
+
+                    loadIconicCollectionsAsync(forceReload = true)
                 } else if (_trendingHome.value.isEmpty() && _homeCategories.value.isEmpty()) {
                     _homeError.value = "Failed to refresh TMDB catalog. Check your connection."
                 }

@@ -242,14 +242,18 @@ fun AnimeWorkerDetailsScreen(
     var showAllEpisodesSheet by remember { mutableStateOf(false) }
     var isAnimeEpisodeOrderDescending by remember(anime?.id, selectedSeasonNumber) { mutableStateOf(false) }
 
-    // Synchronize initial season from anime data
+    // Synchronize initial season and episode from anime data
     LaunchedEffect(anime?.id) {
         if (anime != null) {
             val firstSeason = anime.seasonsData?.keys?.mapNotNull { it.toIntOrNull() }?.minOrNull()
                 ?: anime.seasons?.map { it.season_number }?.filter { it > 0 }?.minOrNull()
                 ?: 1
             selectedSeasonNumber = firstSeason
-            selectedEpisodeNumber = continueWatchingItem?.episodeNumber ?: 1
+            val firstEp = anime.seasonsData?.get(firstSeason.toString())
+                ?.map { it.epNum }
+                ?.minOrNull()
+                ?: 1
+            selectedEpisodeNumber = continueWatchingItem?.episodeNumber ?: firstEp
         }
     }
 
@@ -282,27 +286,29 @@ fun AnimeWorkerDetailsScreen(
     }
 
     val isMovie = anime.isMovie
-    val availableSeasons: List<Int> = remember(anime.seasonsData, anime.seasons) {
-        val keys = anime.seasonsData?.keys?.mapNotNull { it.toIntOrNull() }?.sorted()
-        if (!keys.isNullOrEmpty()) {
-            keys
-        } else if (!anime.seasons.isNullOrEmpty()) {
+    val effectiveSeasonsData = anime.seasonsData
+
+    val availableSeasons: List<Int> = remember(effectiveSeasonsData, anime.seasons) {
+        val keys = effectiveSeasonsData?.keys?.mapNotNull { it.toIntOrNull() }?.sorted()
+        if (!anime.seasons.isNullOrEmpty()) {
             val list = anime.seasons.map { it.season_number }.filter { it > 0 }.sorted()
-            if (list.isNotEmpty()) list else listOf(1)
+            if (list.isNotEmpty()) list else keys.orEmpty().ifEmpty { listOf(1) }
+        } else if (!keys.isNullOrEmpty()) {
+            keys
         } else {
             listOf(1)
         }
     }
 
     // Active season episodes
-    val activeEpisodes = remember(anime.seasonsData, anime.seasons, selectedSeasonNumber, isMovie) {
+    val activeEpisodes = remember(effectiveSeasonsData, anime.seasons, selectedSeasonNumber, isMovie) {
         if (isMovie) {
             emptyList()
         } else {
             val key = selectedSeasonNumber.toString()
-            val list = anime.seasonsData?.get(key)
-                ?: anime.seasonsData?.get("1")
-                ?: anime.seasonsData?.values?.firstOrNull()
+            val list = effectiveSeasonsData?.get(key)
+                ?: effectiveSeasonsData?.get("1")
+                ?: effectiveSeasonsData?.values?.firstOrNull()
             if (!list.isNullOrEmpty()) {
                 list.map { it.epNum }
             } else {
@@ -313,14 +319,15 @@ fun AnimeWorkerDetailsScreen(
         }
     }
 
-    // Compute active stream identifier for MovieBox inline player
+    // Compute active stream identifier for inline player & downloads
     fun computeEmbedUrl(server: String, epNum: Int, sNum: Int): String {
-        return "moviebox://${anime.id}/$sNum/$epNum"
+        val mediaTag = if (isMovie) "movie" else "anime"
+        return "tmdb://$mediaTag/${anime.effectiveTmdbId}/$sNum/$epNum"
     }
 
     var reloadKey by remember { mutableIntStateOf(0) }
 
-    val currentStreamUrl = remember(anime?.id, selectedServer, selectedEpisodeNumber, selectedSeasonNumber, reloadKey) {
+    val currentStreamUrl = remember(anime?.id, selectedServer, selectedEpisodeNumber, selectedSeasonNumber, reloadKey, effectiveSeasonsData) {
         computeEmbedUrl(selectedServer, selectedEpisodeNumber, selectedSeasonNumber)
     }
 
@@ -344,7 +351,7 @@ fun AnimeWorkerDetailsScreen(
         )
     }
 
-    // Direct Native stream extraction for MovieBox Direct HD, offline downloads, or direct stream URLs
+    // Direct Native stream extraction via CoreBeta (S31 / S46 / S42) + HDHub Direct API, or offline downloads
     LaunchedEffect(currentStreamUrl, reloadKey, matchingOfflineAnimeDownload?.id, isMovieBoxAnime, anime.id, selectedSeasonNumber, selectedEpisodeNumber, isLockedByAdGate) {
         if (matchingOfflineAnimeDownload != null) {
             val dl = matchingOfflineAnimeDownload
@@ -396,16 +403,26 @@ fun AnimeWorkerDetailsScreen(
 
         val mbResult = withContext(Dispatchers.IO) {
             try {
+                val preferredAudio = sharedPrefs.getString(
+                    "audio_language",
+                    sharedPrefs.getString("zxc_dub_lang", "hi") ?: "hi"
+                ) ?: "hi"
+                val safeTmdbId = when {
+                    anime.id >= 50_000_000 -> 0
+                    else -> anime.tmdbId ?: 0
+                }
                 com.example.data.extractor.DirectStreamResolver.resolve(
                     context = context,
-                    tmdbId = anime.tmdbId ?: 0,
+                    tmdbId = safeTmdbId,
                     imdbId = anime.imdbId.orEmpty(),
                     anilistId = anime.id.takeIf { it in 1..9_999_999 },
                     title = anime.displayTitle,
+                    year = anime.seasonYear?.toString().orEmpty(),
                     isMovie = anime.isMovie,
                     isAnime = true,
                     seasonNumber = selectedSeasonNumber,
-                    episodeNumber = selectedEpisodeNumber
+                    episodeNumber = selectedEpisodeNumber,
+                    preferredAudio = preferredAudio
                 )
             } catch (_: Exception) {
                 null
@@ -760,13 +777,21 @@ fun AnimeWorkerDetailsScreen(
                 } else if (extractedResult != null && !extractionFailed) {
                     val streamRes = extractedResult!!
                     val thumbUrl = anime.bannerImage ?: anime.coverImage.displayImage
-                    val playerEpisodes = remember(activeEpisodes, thumbUrl, selectedSeasonNumber) {
+                    val seasonEpMap = remember(effectiveSeasonsData, selectedSeasonNumber) {
+                        val sKey = selectedSeasonNumber.toString()
+                        val list = effectiveSeasonsData?.get(sKey)
+                            ?: effectiveSeasonsData?.get("1")
+                            ?: effectiveSeasonsData?.values?.firstOrNull()
+                        list?.associateBy { it.epNum }.orEmpty()
+                    }
+                    val playerEpisodes = remember(activeEpisodes, seasonEpMap, thumbUrl, selectedSeasonNumber) {
                         activeEpisodes.map { epNum ->
+                            val epMeta = seasonEpMap[epNum]
                             com.example.ui.player.PlayerEpisodeItem(
                                 episodeNumber = epNum,
-                                title = "Episode : $epNum",
+                                title = epMeta?.title?.takeIf { it.isNotBlank() } ?: "Episode : $epNum",
                                 subtitle = "Episode #$selectedSeasonNumber.$epNum",
-                                thumbnailUrl = thumbUrl
+                                thumbnailUrl = epMeta?.thumbnail?.takeIf { it.startsWith("http") } ?: thumbUrl
                             )
                         }
                     }
@@ -804,7 +829,7 @@ fun AnimeWorkerDetailsScreen(
                                     selectedEpisodeNumber = activeEpisodes[idx + 1]
                                 } else if (nextSeasonNum != null) {
                                     selectedSeasonNumber = nextSeasonNum
-                                    val nextSeasonEps = anime.seasonsData?.get(nextSeasonNum.toString())
+                                    val nextSeasonEps = effectiveSeasonsData?.get(nextSeasonNum.toString())
                                         ?.map { it.epNum }
                                         ?.sorted()
                                         ?.distinct()
@@ -1270,8 +1295,8 @@ fun AnimeWorkerDetailsScreen(
                                             )
                                             .bouncyClickable(pressedScale = 0.95f) {
                                                 selectedSeasonNumber = sNum
-                                                val firstEpInSeason = anime.seasonsData?.get(sNum.toString())?.firstOrNull()?.epNum
-                                                    ?: anime.seasonsData?.get("1")?.firstOrNull()?.epNum
+                                                val firstEpInSeason = effectiveSeasonsData?.get(sNum.toString())?.firstOrNull()?.epNum
+                                                    ?: effectiveSeasonsData?.get("1")?.firstOrNull()?.epNum
                                                     ?: 1
                                                 selectedEpisodeNumber = firstEpInSeason
                                             }
@@ -1569,16 +1594,17 @@ fun AnimeWorkerDetailsScreen(
         // DOWNLOAD OPTIONS BOTTOM SHEET (Section A)
         // ==========================================
         val cover = anime?.coverImage?.large ?: anime?.coverImage?.extraLarge ?: anime?.bannerImage
-        val workerBulkEpisodes = remember(anime?.id, activeEpisodes, selectedSeasonNumber, isMovie) {
+        val workerBulkEpisodes = remember(anime?.id, activeEpisodes, selectedSeasonNumber, isMovie, effectiveSeasonsData) {
             if (isMovie || anime == null) {
                 emptyList()
             } else {
                 activeEpisodes.map { epNum ->
+                    val epPageUrl = "tmdb://anime/${anime.effectiveTmdbId}/$selectedSeasonNumber/$epNum"
                     com.example.ui.components.BulkEpisodeItem(
                         episodeNumber = epNum,
                         seasonNumber = selectedSeasonNumber,
                         title = "Episode $epNum",
-                        pageUrl = "tmdb://${if (isMovie) "movie" else "anime"}/${anime.effectiveTmdbId}/$selectedSeasonNumber/$epNum"
+                        pageUrl = epPageUrl
                     )
                 }
             }
@@ -2125,12 +2151,21 @@ fun AnimeWorkerDetailsScreen(
                                         }
                                         Spacer(modifier = Modifier.width(12.dp))
                                         Column {
+                                            val epMetaTitle = remember(anime.seasonsData, selectedSeasonNumber, epNum) {
+                                                val sKey = selectedSeasonNumber.toString()
+                                                val epList = anime.seasonsData?.get(sKey)
+                                                    ?: anime.seasonsData?.get("1")
+                                                    ?: anime.seasonsData?.values?.firstOrNull()
+                                                epList?.firstOrNull { it.epNum == epNum }?.title?.takeIf { it.isNotBlank() }
+                                            }
                                             Text(
-                                                text = "Episode $epNum",
+                                                text = epMetaTitle ?: "Episode $epNum",
                                                 color = if (isCurrentEp) themeColor else Color.White,
                                                 fontSize = 14.sp,
                                                 fontWeight = FontWeight.SemiBold,
-                                                fontFamily = MazzardFontFamily
+                                                fontFamily = MazzardFontFamily,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
                                                 text = "24m • Full HD",

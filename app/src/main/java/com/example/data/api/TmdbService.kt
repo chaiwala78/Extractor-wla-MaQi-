@@ -11,6 +11,65 @@ data class TmdbResponse(
 )
 
 @JsonClass(generateAdapter = true)
+data class TmdbTrendingPersonResponse(
+    val results: List<TmdbTrendingPerson>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TmdbTrendingPerson(
+    val id: Int,
+    val name: String? = null,
+    val profile_path: String? = null,
+    val known_for_department: String? = null,
+    val adult: Boolean? = false,
+    val popularity: Double? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TmdbPersonCreditItem(
+    val id: Int,
+    val title: String? = null,
+    val name: String? = null,
+    val poster_path: String? = null,
+    val backdrop_path: String? = null,
+    val release_date: String? = null,
+    val first_air_date: String? = null,
+    val vote_average: Double? = null,
+    val media_type: String? = null,
+    val character: String? = null,
+    val genre_ids: List<Int>? = null,
+    val popularity: Double? = null,
+    val adult: Boolean? = false
+)
+
+@JsonClass(generateAdapter = true)
+data class TmdbPersonCombinedCredits(
+    val cast: List<TmdbPersonCreditItem>? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TmdbPersonDetails(
+    val id: Int,
+    val name: String? = null,
+    val biography: String? = null,
+    val birthday: String? = null,
+    val place_of_birth: String? = null,
+    val profile_path: String? = null,
+    val known_for_department: String? = null,
+    val combined_credits: TmdbPersonCombinedCredits? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TmdbCollectionResponse(
+    val id: Int,
+    val name: String? = null,
+    val overview: String? = null,
+    val poster_path: String? = null,
+    val backdrop_path: String? = null,
+    val parts: List<TmdbItem>? = null
+)
+
+@JsonClass(generateAdapter = true)
 data class TmdbItem(
     val id: Int,
     val title: String? = null,
@@ -202,6 +261,12 @@ interface TmdbService {
         @Query("language") language: String? = null
     ): TmdbResponse
 
+    @GET("trending/person/week")
+    suspend fun getTrendingPeopleWeek(
+        @Query("page") page: Int = 1,
+        @Query("include_adult") includeAdult: Boolean = false
+    ): TmdbTrendingPersonResponse
+
     @GET("discover/movie")
     suspend fun discoverMovies(
         @Query("page") page: Int = 1,
@@ -357,4 +422,17 @@ interface TmdbService {
         @Query("language") language: String? = "en-US",
         @Query("page") page: Int = 1
     ): TmdbResponse
+
+    @GET("collection/{id}")
+    suspend fun getCollection(
+        @Path("id") id: Int,
+        @Query("language") language: String? = "en-US"
+    ): TmdbCollectionResponse
+
+    @GET("person/{id}")
+    suspend fun getPersonDetails(
+        @Path("id") id: Int,
+        @Query("language") language: String? = "en-US",
+        @Query("append_to_response") appendToResponse: String? = "combined_credits"
+    ): TmdbPersonDetails
 }

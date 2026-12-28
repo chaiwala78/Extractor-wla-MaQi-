@@ -68,6 +68,14 @@ object DirectStreamResolver {
             .build()
     }
 
+    private fun isDataSaverEnabled(context: Context): Boolean {
+        return try {
+            com.example.data.DataSaverManager.isEnabled(context)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun buildCacheKey(
         tmdbId: Int,
         imdbId: String,
@@ -76,14 +84,20 @@ object DirectStreamResolver {
         isAnime: Boolean,
         seasonNumber: Int,
         episodeNumber: Int,
-        preferredAudio: String
+        preferredAudio: String,
+        dataSaverEnabled: Boolean = false,
+        title: String = ""
     ): String = buildString {
         append(if (isAnime) "anime" else if (isMovie) "movie" else "tv")
         append("_").append(tmdbId)
         append("_").append(imdbId)
         append("_").append(anilistId ?: 0)
+        if (tmdbId <= 0 && imdbId.isBlank() && (anilistId == null || anilistId <= 0) && title.isNotBlank()) {
+            append("_t").append(title.lowercase().replace(Regex("[^a-z0-9]"), "").take(48))
+        }
         append("_s").append(seasonNumber).append("e").append(episodeNumber)
         append("_").append(preferredAudio.lowercase())
+        append(if (dataSaverEnabled) "_ds1" else "_ds0")
     }
 
     /**
@@ -103,6 +117,7 @@ object DirectStreamResolver {
         episodeNumber: Int = 1,
         preferredAudio: String = "hi"
     ) {
+        val dataSaverEnabled = isDataSaverEnabled(context)
         val cacheKey = buildCacheKey(
             tmdbId = tmdbId,
             imdbId = imdbId,
@@ -111,7 +126,9 @@ object DirectStreamResolver {
             isAnime = isAnime,
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
-            preferredAudio = preferredAudio
+            preferredAudio = preferredAudio,
+            dataSaverEnabled = dataSaverEnabled,
+            title = title
         )
         val now = System.currentTimeMillis()
         memoryCache[cacheKey]?.let { cached ->
@@ -186,6 +203,7 @@ object DirectStreamResolver {
         }
 
         // 1. Check 15-Minute Android RAM Cache first (0ms instant hit for Player <-> Pre-fetched Details)
+        val dataSaverEnabled = isDataSaverEnabled(context)
         val cacheKey = buildCacheKey(
             tmdbId = tmdbId,
             imdbId = imdbId,
@@ -194,7 +212,9 @@ object DirectStreamResolver {
             isAnime = isAnime,
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
-            preferredAudio = preferredAudio
+            preferredAudio = preferredAudio,
+            dataSaverEnabled = dataSaverEnabled,
+            title = title
         )
 
         val now = System.currentTimeMillis()
@@ -237,6 +257,7 @@ object DirectStreamResolver {
                 episodeNumber = episodeNumber,
                 preferredAudio = preferredAudio,
                 trimmedEmbed = trimmedEmbed,
+                dataSaverEnabled = dataSaverEnabled,
                 onStatusUpdate = onStatusUpdate
             )
         }
@@ -262,6 +283,7 @@ object DirectStreamResolver {
         episodeNumber: Int,
         preferredAudio: String,
         trimmedEmbed: String,
+        dataSaverEnabled: Boolean = false,
         onStatusUpdate: ((String) -> Unit)?
     ): ExtractResult? = coroutineScope {
         onStatusUpdate?.invoke("⚡ Preparing Best Direct HD Stream...")
@@ -272,7 +294,7 @@ object DirectStreamResolver {
         val workerJob = async {
             val gatewayOverride = com.example.data.api.CloudflareConfigManager.getVaultDirectEngineUrl("DIRECT_WORKER_GATEWAY")
             if (gatewayOverride.isNullOrBlank()) return@async null
-            val res = withTimeoutOrNull(3800L) {
+            val rawRes = withTimeoutOrNull(3800L) {
                 fetchFromCloudflareWorkerBackend(
                     context = context,
                     tmdbId = tmdbId,
@@ -287,19 +309,49 @@ object DirectStreamResolver {
                     preferredAudio = preferredAudio
                 )
             }
+            val res = if (rawRes != null && rawRes.streamLinks.isNotEmpty() && dataSaverEnabled) {
+                val filteredStreams = rankUnifiedStreams(
+                    links = com.example.data.DataSaverManager.filterLinksForDataSaver(rawRes.streamLinks, isMovie),
+                    isAnime = isAnime,
+                    preferredAudio = preferredAudio,
+                    dataSaverEnabled = true
+                )
+                val filteredDownloads = rankForDownload(
+                    links = com.example.data.DataSaverManager.filterLinksForDataSaver(
+                        rawRes.downloadLinks.ifEmpty { rawRes.streamLinks },
+                        isMovie
+                    ),
+                    isAnime = isAnime,
+                    preferredAudio = preferredAudio,
+                    dataSaverEnabled = true
+                )
+                val win = filteredStreams.first()
+                rawRes.copy(
+                    url = win.url,
+                    headers = win.headers.ifEmpty { rawRes.headers },
+                    streamLinks = filteredStreams,
+                    downloadLinks = filteredDownloads,
+                    sourceName = win.name.ifBlank { rawRes.sourceName }
+                )
+            } else {
+                rawRes
+            }
             if (res != null && res.streamLinks.isNotEmpty()) {
                 fastWinner.complete(res)
             }
             res
         }
 
-        // Track B0: CoreBeta Fast Fallback (S39/S31/S42 — ~300ms 720p/1080p backup)
-        // Launched in parallel, but does NOT hijack fastWinner ahead of HDHub 1080p/2160p unless HD takes >1.65s
+        // Track B0: CoreBeta Fast Fallback (S31 MP4 / S46 1080p HLS / S42 HLS — ~317-750ms reliable backup)
+        // Launched in parallel, does NOT hijack fastWinner ahead of HDHub 1080p/2160p unless HD takes >1.75s
         val way2MoviesJob = async {
-            if (!isAnime && tmdbId > 0) {
-                withTimeoutOrNull(3600L) {
+            if (tmdbId > 0 || imdbId.isNotBlank() || title.isNotBlank()) {
+                withTimeoutOrNull(5500L) {
                     CoreBetaExtractor.extractStreams(
                         tmdbId = tmdbId,
+                        imdbId = imdbId,
+                        title = title,
+                        year = year,
                         isMovie = isMovie,
                         seasonNumber = seasonNumber,
                         episodeNumber = episodeNumber,
@@ -329,7 +381,9 @@ object DirectStreamResolver {
                         isAnime = isAnime,
                         preferredAudio = preferredAudio,
                         introSkip = jaRes.introSkip,
-                        outroSkip = jaRes.outroSkip
+                        outroSkip = jaRes.outroSkip,
+                        isMovie = isMovie,
+                        dataSaverEnabled = dataSaverEnabled
                     )
                     if (built != null) {
                         fastWinner.complete(built)
@@ -376,41 +430,59 @@ object DirectStreamResolver {
                 links
             }
 
-            val penguJob = async {
-                // MovieBox/PenguPlay API removed
-                emptyList<ExtractedStreamLink>()
-            }
+            // When tmdbId == 0 and caller passed no imdbId, retry CoreBeta with resolvedImdb in parallel with HDHub
+            val w2mWithImdbJob = if (tmdbId <= 0 && !imdbId.startsWith("tt")) {
+                async {
+                    val alreadyHit = way2MoviesJob.isCompleted &&
+                        (way2MoviesJob.await()?.streamLinks?.isNotEmpty() == true)
+                    if (alreadyHit) {
+                        null
+                    } else {
+                        withTimeoutOrNull(4500L) {
+                            CoreBetaExtractor.extractStreams(
+                                tmdbId = tmdbId,
+                                imdbId = resolvedImdb,
+                                title = title,
+                                year = year,
+                                isMovie = isMovie,
+                                seasonNumber = seasonNumber,
+                                episodeNumber = episodeNumber,
+                                preferredAudio = preferredAudio
+                            )
+                        }
+                    }
+                }
+            } else null
 
-            val bothDoneWatcher = async {
+            val hdDoneWatcher = async {
                 hdHubDirectJob.await()
-                penguJob.await()
                 firstHdSignal.complete(Unit)
             }
 
-            // Wait until HDHub Direct API (1080p/2160p) or Pengu (1080p) responds first
+            // Wait until HDHub Direct API (1080p/2160p) responds
             firstHdSignal.await()
-            bothDoneWatcher.cancel()
+            hdDoneWatcher.cancel()
 
-            // Brief 280ms grace window so sibling HD source & CoreBeta join the very first quality/server list
+            // Brief grace window so CoreBeta joins the very first quality/server list
             val hdLinks = if (hdHubDirectJob.isCompleted) {
                 hdHubDirectJob.await()
             } else {
                 withTimeoutOrNull(350L) { hdHubDirectJob.await() }.orEmpty()
-            }
-            val pgLinks = if (penguJob.isCompleted) {
-                penguJob.await()
-            } else {
-                withTimeoutOrNull(250L) { penguJob.await() }.orEmpty()
             }
             val w2mRes = if (way2MoviesJob.isCompleted) {
                 way2MoviesJob.await()
             } else {
                 withTimeoutOrNull(180L) { way2MoviesJob.await() }
             }
-            val w2mLinks = w2mRes?.streamLinks.orEmpty()
-            val w2mSubs = w2mRes?.subtitles.orEmpty()
+            val w2mImdbRes = when {
+                w2mWithImdbJob == null -> null
+                w2mWithImdbJob.isCompleted -> w2mWithImdbJob.await()
+                else -> withTimeoutOrNull(if (hdLinks.isEmpty()) 2500L else 250L) { w2mWithImdbJob.await() }
+            }
+            val w2mLinks = (w2mRes?.streamLinks.orEmpty() + w2mImdbRes?.streamLinks.orEmpty()).distinctBy { it.url }
+            val w2mSubs = (w2mRes?.subtitles.orEmpty() + w2mImdbRes?.subtitles.orEmpty()).distinctBy { it.url }
 
-            val mergedFastLinks = if (isAnime) (pgLinks + hdLinks) else (hdLinks + pgLinks + w2mLinks)
+            val mergedFastLinks = hdLinks + w2mLinks
             if (mergedFastLinks.isNotEmpty()) {
                 val introDbSegments = if (!isMovie && seasonNumber > 0 && episodeNumber > 0) {
                     withTimeoutOrNull(1800L) {
@@ -424,7 +496,9 @@ object DirectStreamResolver {
                     preferredAudio = preferredAudio,
                     introSkip = introDbSegments?.intro?.toRangePair(),
                     outroSkip = introDbSegments?.outro?.toRangePair(),
-                    lastWorkingKey = lastWorkingKey
+                    lastWorkingKey = lastWorkingKey,
+                    isMovie = isMovie,
+                    dataSaverEnabled = dataSaverEnabled
                 )
                 if (built != null) {
                     fastWinner.complete(built)
@@ -432,11 +506,11 @@ object DirectStreamResolver {
                     resolverScope.async {
                         try {
                             val fullHd = hdHubDirectJob.await()
-                            val fullPg = penguJob.await()
                             val fullW2mRes = way2MoviesJob.await()
-                            val fullW2m = fullW2mRes?.streamLinks.orEmpty()
-                            val fullSubs = fullW2mRes?.subtitles.orEmpty()
-                            val fullLinks = if (isAnime) (fullPg + fullHd) else (fullHd + fullPg + fullW2m)
+                            val fullW2mImdbRes = w2mWithImdbJob?.await()
+                            val fullW2m = (fullW2mRes?.streamLinks.orEmpty() + fullW2mImdbRes?.streamLinks.orEmpty()).distinctBy { it.url }
+                            val fullSubs = (fullW2mRes?.subtitles.orEmpty() + fullW2mImdbRes?.subtitles.orEmpty()).distinctBy { it.url }
+                            val fullLinks = fullHd + fullW2m
                             if (fullLinks.isNotEmpty()) {
                                 buildFinalExtractResult(
                                     rawLinks = fullLinks,
@@ -445,7 +519,9 @@ object DirectStreamResolver {
                                     preferredAudio = preferredAudio,
                                     introSkip = built.introSkip,
                                     outroSkip = built.outroSkip,
-                                    lastWorkingKey = lastWorkingKey
+                                    lastWorkingKey = lastWorkingKey,
+                                    isMovie = isMovie,
+                                    dataSaverEnabled = dataSaverEnabled
                                 )?.let { enriched ->
                                     cacheResult(cacheKey, enriched)
                                     _liveEnrichedStreams.tryEmit(
@@ -468,10 +544,10 @@ object DirectStreamResolver {
         }
 
         // Smart Quality-First Fallback Timer:
-        // If HDHub (1080p/2160p) + Pengu haven't finished within 1.75s, promote CoreBeta (Fast 720p) immediately
+        // If HDHub (1080p/2160p) + Pengu haven't finished within 1.75s, promote CoreBeta (Fast 720p/1080p) immediately
         // so playback NEVER stalls — and when HDHub/Pengu finish a moment later, push 1080p/4K live into the switcher!
         val fastFallbackTimerJob = async {
-            if (!isAnime) {
+            if (tmdbId > 0 || imdbId.isNotBlank() || title.isNotBlank()) {
                 kotlinx.coroutines.delay(1750L)
                 if (!fastWinner.isCompleted) {
                     val w2mRes = if (way2MoviesJob.isCompleted) way2MoviesJob.await() else withTimeoutOrNull(450L) { way2MoviesJob.await() }
@@ -479,10 +555,12 @@ object DirectStreamResolver {
                         buildFinalExtractResult(
                             rawLinks = w2mRes.streamLinks,
                             rawSubs = w2mRes.subtitles,
-                            isAnime = false,
+                            isAnime = isAnime,
                             preferredAudio = preferredAudio,
                             introSkip = null,
-                            outroSkip = null
+                            outroSkip = null,
+                            isMovie = isMovie,
+                            dataSaverEnabled = dataSaverEnabled
                         )?.let { fastWinner.complete(it) }
                     }
                 }
@@ -502,7 +580,9 @@ object DirectStreamResolver {
                     isAnime = isAnime,
                     preferredAudio = preferredAudio,
                     introSkip = null,
-                    outroSkip = null
+                    outroSkip = null,
+                    isMovie = isMovie,
+                    dataSaverEnabled = dataSaverEnabled
                 )
             } ?: wRes ?: jRes?.let {
                 buildFinalExtractResult(
@@ -511,7 +591,9 @@ object DirectStreamResolver {
                     isAnime = isAnime,
                     preferredAudio = preferredAudio,
                     introSkip = it.introSkip,
-                    outroSkip = it.outroSkip
+                    outroSkip = it.outroSkip,
+                    isMovie = isMovie,
+                    dataSaverEnabled = dataSaverEnabled
                 )
             }
             fastWinner.complete(fallbackFast)
@@ -539,7 +621,9 @@ object DirectStreamResolver {
                             isAnime = isAnime,
                             preferredAudio = preferredAudio,
                             introSkip = winningFastResult.introSkip,
-                            outroSkip = winningFastResult.outroSkip
+                            outroSkip = winningFastResult.outroSkip,
+                            isMovie = isMovie,
+                            dataSaverEnabled = dataSaverEnabled
                         )?.let { enriched ->
                             cacheResult(cacheKey, enriched)
                             _liveEnrichedStreams.tryEmit(
@@ -621,7 +705,9 @@ object DirectStreamResolver {
             preferredAudio = preferredAudio,
             introSkip = webExtracted?.introSkip,
             outroSkip = webExtracted?.outroSkip,
-            lastWorkingKey = lastWorkingKey
+            lastWorkingKey = lastWorkingKey,
+            isMovie = isMovie,
+            dataSaverEnabled = dataSaverEnabled
         )
 
         if (fallbackResult != null) {
@@ -645,7 +731,9 @@ object DirectStreamResolver {
         preferredAudio: String,
         introSkip: Pair<Long, Long>?,
         outroSkip: Pair<Long, Long>?,
-        lastWorkingKey: String? = null
+        lastWorkingKey: String? = null,
+        isMovie: Boolean = true,
+        dataSaverEnabled: Boolean = false
     ): ExtractResult? {
         if (rawLinks.isEmpty()) return null
 
@@ -667,11 +755,23 @@ object DirectStreamResolver {
             link.copy(name = displayName)
         }
 
-        val streamCandidates = cleanedLinks.filter { !it.isDownloadOnly }.ifEmpty { cleanedLinks }
+        val streamCandidatesRaw = cleanedLinks.filter { !it.isDownloadOnly }.ifEmpty { cleanedLinks }
+        val streamCandidates = if (dataSaverEnabled) {
+            com.example.data.DataSaverManager.filterLinksForDataSaver(streamCandidatesRaw, isMovie)
+        } else {
+            streamCandidatesRaw
+        }
+        val downloadCandidates = if (dataSaverEnabled) {
+            com.example.data.DataSaverManager.filterLinksForDataSaver(cleanedLinks, isMovie)
+        } else {
+            cleanedLinks
+        }
+
         val rankedStreamLinksRaw = rankUnifiedStreams(
             links = streamCandidates,
             isAnime = isAnime,
-            preferredAudio = preferredAudio
+            preferredAudio = preferredAudio,
+            dataSaverEnabled = dataSaverEnabled
         )
         // Promote last working source (query-string stripped) when not known dead
         val rankedStreamLinks = if (!lastWorkingKey.isNullOrBlank()) {
@@ -685,9 +785,10 @@ object DirectStreamResolver {
         }
 
         val rankedDownloadLinks = rankForDownload(
-            links = cleanedLinks,
+            links = downloadCandidates,
             isAnime = isAnime,
-            preferredAudio = preferredAudio
+            preferredAudio = preferredAudio,
+            dataSaverEnabled = dataSaverEnabled
         )
 
         val winningLink = rankedStreamLinks.first()
@@ -904,12 +1005,13 @@ object DirectStreamResolver {
      * Quality-First Smart Stream Ranking (v5.0 — True 1080p & 2160p 4K Priority):
      * - Auto-plays crisp 1080p (HDHub Direct API / Pengu) #1
      * - Keeps 2160p (4K) directly selectable at the top of Quality/Server switcher (never hidden!)
-     * - Keeps CoreBeta (S31/S39/S42 720p) as ultra-fast backup / low-data option
+     * - Keeps CoreBeta (S31/S46/S42) as ultra-fast backup / low-data option
      */
     fun rankUnifiedStreams(
         links: List<ExtractedStreamLink>,
         isAnime: Boolean,
-        preferredAudio: String = "hi"
+        preferredAudio: String = "hi",
+        dataSaverEnabled: Boolean = false
     ): List<ExtractedStreamLink> {
         val prefersHindi = preferredAudio.startsWith("hi", ignoreCase = true)
         return links.sortedWith(
@@ -928,31 +1030,71 @@ object DirectStreamResolver {
                     else -> 5
                 }
             }.thenBy { link ->
-                // Step 3: True Resolution Priority (1080p Default #1 -> 2160p 4K #2 -> 720p Fast #3 -> 480p #4)
+                // Step 3: True Resolution Priority (under Data Saver: keep 720p/1080p at tier 0 so S31/S42 & lightest size win)
                 val q = link.quality.uppercase()
                 val urlLower = link.url.lowercase()
                 val isCapped720 = urlLower.contains("/720/")
-                when {
-                    !isCapped720 && (q.contains("1080") || q == "FHD") -> 0
-                    q.contains("2160") || q.contains("4K") || q.contains("UHD") -> 1
-                    q.contains("720") || isCapped720 -> 2
-                    q.contains("AUTO") -> 3
-                    q.contains("480") -> 4
-                    else -> 5
+                if (dataSaverEnabled) {
+                    when {
+                        q.contains("720") || isCapped720 || q.contains("1080") || q == "FHD" -> 0
+                        q.contains("AUTO") -> 1
+                        q.contains("480") -> 2
+                        q.contains("2160") || q.contains("4K") || q.contains("UHD") -> 4
+                        else -> 3
+                    }
+                } else {
+                    when {
+                        !isCapped720 && (q.contains("1080") || q == "FHD") -> 0
+                        q.contains("2160") || q.contains("4K") || q.contains("UHD") -> 1
+                        q.contains("720") || isCapped720 -> 2
+                        q.contains("AUTO") -> 3
+                        q.contains("480") -> 4
+                        else -> 5
+                    }
                 }
             }.thenBy { link ->
                 // Step 4: Provider & CDN Reliability within the same resolution tier
                 val idLower = link.id.lowercase()
                 val cdnLower = link.cdnHost.lowercase()
                 if (isAnime) {
+                    if (prefersHindi) {
+                        when {
+                            idLower.startsWith("w2m_s31_") -> 0
+                            idLower.startsWith("hdhub_api_") -> 1
+                            idLower.startsWith("w2m_s46_") -> 2
+                            idLower.startsWith("w2m_s42_") -> 3
+                            idLower.startsWith("w2m_") -> 4
+                            idLower.startsWith("pengu_") -> 5
+                            idLower.startsWith("justanime_momo") -> 6
+                            idLower.startsWith("justanime_calm") -> 7
+                            idLower.startsWith("justanime_animegg") -> 8
+                            idLower.startsWith("justanime_gigi") -> 9
+                            else -> 10
+                        }
+                    } else {
+                        when {
+                            idLower.startsWith("justanime_momo") -> 0
+                            idLower.startsWith("justanime_calm") -> 1
+                            idLower.startsWith("justanime_animegg") -> 2
+                            idLower.startsWith("justanime_gigi") -> 3
+                            idLower.startsWith("hdhub_api_") -> 4
+                            idLower.startsWith("pengu_") -> 5
+                            idLower.startsWith("w2m_s31_") -> 6
+                            idLower.startsWith("w2m_s46_") -> 7
+                            idLower.startsWith("w2m_s42_") -> 8
+                            idLower.startsWith("w2m_") -> 9
+                            else -> 10
+                        }
+                    }
+                } else if (dataSaverEnabled) {
                     when {
-                        idLower.startsWith("justanime_momo") -> 0
-                        idLower.startsWith("justanime_calm") -> 1
-                        idLower.startsWith("justanime_animegg") -> 2
-                        idLower.startsWith("justanime_gigi") -> 3
-                        idLower.startsWith("hdhub_api_") -> 4
-                        idLower.startsWith("pengu_") -> 5
-                        idLower.startsWith("w2m_") -> 6
+                        idLower.startsWith("w2m_s31_") -> 0
+                        idLower.startsWith("w2m_s46_") -> 1
+                        idLower.startsWith("w2m_s42_") -> 2
+                        idLower.startsWith("pengu_") -> 3
+                        idLower.startsWith("w2m_") -> 4
+                        idLower.startsWith("hdhub_api_") -> 5
+                        idLower.startsWith("hdhub_") -> 6
                         else -> 7
                     }
                 } else {
@@ -961,17 +1103,20 @@ object DirectStreamResolver {
                         idLower.startsWith("hdhub_api_") -> 1
                         idLower.startsWith("pengu_") -> 2
                         idLower.startsWith("w2m_s31_") -> 3
-                        idLower.startsWith("w2m_s39_") -> 4
+                        idLower.startsWith("w2m_s46_") -> 4
                         idLower.startsWith("w2m_s42_") -> 5
-                        idLower.startsWith("w2m_s33_") -> 6
-                        idLower.startsWith("w2m_") -> 7
-                        idLower.startsWith("hdhub_") -> 8
-                        else -> 9
+                        idLower.startsWith("w2m_") -> 6
+                        idLower.startsWith("hdhub_") -> 7
+                        else -> 8
                     }
                 }
             }.thenBy { link ->
                 // Step 5: Prefer lighter, quick-seeking file sizes within the same quality (e.g. 800MB-3.2GB for 1080p)
-                if (link.sizeBytes in 100_000_000L..4_500_000_000L) link.sizeBytes else Long.MAX_VALUE
+                if (dataSaverEnabled) {
+                    if (link.sizeBytes > 0L) link.sizeBytes else Long.MAX_VALUE
+                } else {
+                    if (link.sizeBytes in 100_000_000L..4_500_000_000L) link.sizeBytes else Long.MAX_VALUE
+                }
             }
         )
     }
@@ -984,7 +1129,8 @@ object DirectStreamResolver {
     fun rankForDownload(
         links: List<ExtractedStreamLink>,
         isAnime: Boolean,
-        preferredAudio: String = "hi"
+        preferredAudio: String = "hi",
+        dataSaverEnabled: Boolean = false
     ): List<ExtractedStreamLink> {
         val prefersHindi = preferredAudio.startsWith("hi", ignoreCase = true)
         return links.sortedWith(
@@ -1005,18 +1151,23 @@ object DirectStreamResolver {
                 val idLower = link.id.lowercase()
                 when {
                     idLower.startsWith("w2m_s31_") -> 0
-                    cdnLower.contains("pixeldrain") -> 1
-                    cdnLower.contains("fsl") -> 2
-                    cdnLower.contains("10gbps") -> 3
-                    idLower.startsWith("pengu_") -> 4
-                    cdnLower.contains("r2") -> 5
-                    idLower.startsWith("hdhub_api_") -> 6
-                    idLower.startsWith("w2m_") -> 7
-                    else -> 8
+                    dataSaverEnabled && idLower.startsWith("w2m_s42_") -> 1
+                    cdnLower.contains("pixeldrain") -> if (dataSaverEnabled) 2 else 1
+                    cdnLower.contains("fsl") -> if (dataSaverEnabled) 3 else 2
+                    cdnLower.contains("10gbps") -> if (dataSaverEnabled) 4 else 3
+                    idLower.startsWith("pengu_") -> if (dataSaverEnabled) 5 else 4
+                    cdnLower.contains("r2") -> if (dataSaverEnabled) 6 else 5
+                    idLower.startsWith("hdhub_api_") -> if (dataSaverEnabled) 7 else 6
+                    idLower.startsWith("w2m_") -> if (dataSaverEnabled) 8 else 7
+                    else -> 9
                 }
             }.thenBy { link ->
-                // Step 4: Prefer links with exact known videoSize bytes
-                if (link.sizeBytes > 0L) 0 else 1
+                // Step 4: Prefer links with exact known videoSize bytes (smallest first under Data Saver)
+                if (dataSaverEnabled) {
+                    if (link.sizeBytes > 0L) link.sizeBytes else Long.MAX_VALUE
+                } else {
+                    if (link.sizeBytes > 0L) 0L else 1L
+                }
             }
         )
     }

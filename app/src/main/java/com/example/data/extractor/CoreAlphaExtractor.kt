@@ -220,7 +220,7 @@ object CoreAlphaExtractor {
                         val hdrs = mutableMapOf("User-Agent" to DEFAULT_USER_AGENT)
                         val hakunaKey = AppSecurityUtil.getHakunaHostKeyword()
                         if (hakunaKey.isNotBlank() && streamUrl.contains(hakunaKey, ignoreCase = true)) {
-                            hdrs["Referer"] = AppSecurityUtil.getNetfilmReferer()
+                            hdrs.remove("Referer")
                         }
                         val q = inferQualityFromUrl(streamUrl)
                         links.add(

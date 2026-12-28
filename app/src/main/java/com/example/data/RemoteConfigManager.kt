@@ -35,7 +35,14 @@ data class RemoteConfigData(
     val isUpdateRequired: Boolean = false,
     val currentVersionName: String = BuildConfig.VERSION_NAME,
     val isAnnouncementDismissed: Boolean = false,
-    val isChecking: Boolean = false
+    val isChecking: Boolean = false,
+    // Feature Kill Switches
+    val featureDownloaderEnabled: Boolean = true,
+    val featureAnimeEnabled: Boolean = true,
+    val featureWatchlistSyncEnabled: Boolean = true,
+    val featureSupportBannerEnabled: Boolean = false,
+    val supportBannerText: String = "",
+    val supportBannerUrl: String = ""
 )
 
 /**
@@ -61,6 +68,18 @@ object RemoteConfigManager {
     const val KEY_ANNOUNCEMENT_MESSAGE = "announcement_message"
     const val KEY_ANNOUNCEMENT_ID = "announcement_id"
 
+    // Feature Kill Switches & Social Links
+    const val KEY_FEATURE_DOWNLOADER = "feature_downloader_enabled"
+    const val KEY_FEATURE_ANIME = "feature_anime_enabled"
+    const val KEY_FEATURE_WATCHLIST_SYNC = "feature_watchlist_sync_enabled"
+    const val KEY_FEATURE_SUPPORT_BANNER = "feature_support_banner_enabled"
+    const val KEY_SUPPORT_BANNER_TEXT = "support_banner_text"
+    const val KEY_SUPPORT_BANNER_URL = "support_banner_url"
+    const val KEY_SHARE_MESSAGE = "share_message"
+    const val KEY_TELEGRAM_URL = "telegram_url"
+    const val KEY_INSTAGRAM_URL = "instagram_url"
+    const val KEY_SUPPORT_URL = "support_url"
+
     // In-app default values
     private val DEFAULTS = mapOf(
         KEY_MAINTENANCE_MODE to false,
@@ -71,7 +90,13 @@ object RemoteConfigManager {
         KEY_ANNOUNCEMENT_ENABLED to false,
         KEY_ANNOUNCEMENT_TITLE to "",
         KEY_ANNOUNCEMENT_MESSAGE to "",
-        KEY_ANNOUNCEMENT_ID to ""
+        KEY_ANNOUNCEMENT_ID to "",
+        KEY_FEATURE_DOWNLOADER to true,
+        KEY_FEATURE_ANIME to true,
+        KEY_FEATURE_WATCHLIST_SYNC to true,
+        KEY_FEATURE_SUPPORT_BANNER to false,
+        KEY_SUPPORT_BANNER_TEXT to "",
+        KEY_SUPPORT_BANNER_URL to ""
     )
 
     private val _configState = MutableStateFlow(RemoteConfigData())
@@ -111,7 +136,17 @@ object RemoteConfigManager {
                 annEnabled = if (obj.has(KEY_ANNOUNCEMENT_ENABLED)) obj.optBoolean(KEY_ANNOUNCEMENT_ENABLED) else null,
                 annTitle = obj.optString(KEY_ANNOUNCEMENT_TITLE).takeIf { it.isNotBlank() },
                 annMsg = obj.optString(KEY_ANNOUNCEMENT_MESSAGE).takeIf { it.isNotBlank() },
-                annId = obj.optString(KEY_ANNOUNCEMENT_ID).takeIf { it.isNotBlank() }
+                annId = obj.optString(KEY_ANNOUNCEMENT_ID).takeIf { it.isNotBlank() },
+                featureDownloader = if (obj.has(KEY_FEATURE_DOWNLOADER)) obj.optBoolean(KEY_FEATURE_DOWNLOADER) else null,
+                featureAnime = if (obj.has(KEY_FEATURE_ANIME)) obj.optBoolean(KEY_FEATURE_ANIME) else null,
+                featureWatchlistSync = if (obj.has(KEY_FEATURE_WATCHLIST_SYNC)) obj.optBoolean(KEY_FEATURE_WATCHLIST_SYNC) else null,
+                featureSupportBanner = if (obj.has(KEY_FEATURE_SUPPORT_BANNER)) obj.optBoolean(KEY_FEATURE_SUPPORT_BANNER) else null,
+                supportBannerText = obj.optString(KEY_SUPPORT_BANNER_TEXT).takeIf { it.isNotBlank() },
+                supportBannerUrl = obj.optString(KEY_SUPPORT_BANNER_URL).takeIf { it.isNotBlank() },
+                shareMessage = obj.optString(KEY_SHARE_MESSAGE).takeIf { it.isNotBlank() },
+                telegramUrl = obj.optString(KEY_TELEGRAM_URL).takeIf { it.isNotBlank() },
+                instagramUrl = obj.optString(KEY_INSTAGRAM_URL).takeIf { it.isNotBlank() },
+                supportUrl = obj.optString(KEY_SUPPORT_URL).takeIf { it.isNotBlank() }
             )
         } catch (_: Exception) {}
     }
@@ -147,6 +182,20 @@ object RemoteConfigManager {
                 val annTitle = snap.getString(KEY_ANNOUNCEMENT_TITLE)
                 val annMsg = snap.getString(KEY_ANNOUNCEMENT_MESSAGE)
                 val annId = snap.getString(KEY_ANNOUNCEMENT_ID)
+                val featureDownloader = snap.getBoolean(KEY_FEATURE_DOWNLOADER)
+                    ?: snap.getString(KEY_FEATURE_DOWNLOADER)?.toBooleanStrictOrNull()
+                val featureAnime = snap.getBoolean(KEY_FEATURE_ANIME)
+                    ?: snap.getString(KEY_FEATURE_ANIME)?.toBooleanStrictOrNull()
+                val featureWatchlistSync = snap.getBoolean(KEY_FEATURE_WATCHLIST_SYNC)
+                    ?: snap.getString(KEY_FEATURE_WATCHLIST_SYNC)?.toBooleanStrictOrNull()
+                val featureSupportBanner = snap.getBoolean(KEY_FEATURE_SUPPORT_BANNER)
+                    ?: snap.getString(KEY_FEATURE_SUPPORT_BANNER)?.toBooleanStrictOrNull()
+                val supportBannerText = snap.getString(KEY_SUPPORT_BANNER_TEXT)
+                val supportBannerUrl = snap.getString(KEY_SUPPORT_BANNER_URL)
+                val shareMessage = snap.getString(KEY_SHARE_MESSAGE)
+                val telegramUrl = snap.getString(KEY_TELEGRAM_URL)
+                val instagramUrl = snap.getString(KEY_INSTAGRAM_URL)
+                val supportUrl = snap.getString(KEY_SUPPORT_URL)
 
                 // Persist locally for instant cold-start hydration without hitting Firestore again
                 val cacheObj = org.json.JSONObject().apply {
@@ -160,6 +209,16 @@ object RemoteConfigManager {
                     if (!annTitle.isNullOrBlank()) put(KEY_ANNOUNCEMENT_TITLE, annTitle)
                     if (!annMsg.isNullOrBlank()) put(KEY_ANNOUNCEMENT_MESSAGE, annMsg)
                     if (!annId.isNullOrBlank()) put(KEY_ANNOUNCEMENT_ID, annId)
+                    featureDownloader?.let { put(KEY_FEATURE_DOWNLOADER, it) }
+                    featureAnime?.let { put(KEY_FEATURE_ANIME, it) }
+                    featureWatchlistSync?.let { put(KEY_FEATURE_WATCHLIST_SYNC, it) }
+                    featureSupportBanner?.let { put(KEY_FEATURE_SUPPORT_BANNER, it) }
+                    if (!supportBannerText.isNullOrBlank()) put(KEY_SUPPORT_BANNER_TEXT, supportBannerText)
+                    if (!supportBannerUrl.isNullOrBlank()) put(KEY_SUPPORT_BANNER_URL, supportBannerUrl)
+                    if (!shareMessage.isNullOrBlank()) put(KEY_SHARE_MESSAGE, shareMessage)
+                    if (!telegramUrl.isNullOrBlank()) put(KEY_TELEGRAM_URL, telegramUrl)
+                    if (!instagramUrl.isNullOrBlank()) put(KEY_INSTAGRAM_URL, instagramUrl)
+                    if (!supportUrl.isNullOrBlank()) put(KEY_SUPPORT_URL, supportUrl)
                 }
                 prefs.edit().putString(PREF_CACHED_FS_GLOBAL_JSON, cacheObj.toString()).apply()
 
@@ -174,7 +233,17 @@ object RemoteConfigManager {
                     annEnabled = annEnabled,
                     annTitle = annTitle,
                     annMsg = annMsg,
-                    annId = annId
+                    annId = annId,
+                    featureDownloader = featureDownloader,
+                    featureAnime = featureAnime,
+                    featureWatchlistSync = featureWatchlistSync,
+                    featureSupportBanner = featureSupportBanner,
+                    supportBannerText = supportBannerText,
+                    supportBannerUrl = supportBannerUrl,
+                    shareMessage = shareMessage,
+                    telegramUrl = telegramUrl,
+                    instagramUrl = instagramUrl,
+                    supportUrl = supportUrl
                 )
             } catch (e: Exception) {
                 Log.w(TAG, "Firestore app_config/global fetch skipped: ${e.message}")
@@ -193,7 +262,17 @@ object RemoteConfigManager {
         annEnabled: Boolean?,
         annTitle: String?,
         annMsg: String?,
-        annId: String?
+        annId: String?,
+        featureDownloader: Boolean? = null,
+        featureAnime: Boolean? = null,
+        featureWatchlistSync: Boolean? = null,
+        featureSupportBanner: Boolean? = null,
+        supportBannerText: String? = null,
+        supportBannerUrl: String? = null,
+        shareMessage: String? = null,
+        telegramUrl: String? = null,
+        instagramUrl: String? = null,
+        supportUrl: String? = null
     ) {
         var current = _configState.value
         if (maint != null) {
@@ -218,6 +297,10 @@ object RemoteConfigManager {
         } else if (!upUrl.isNullOrBlank()) {
             AppShareConfig.appDownloadLink = upUrl
         }
+        if (!shareMessage.isNullOrBlank()) AppShareConfig.shareMessageTemplate = shareMessage
+        if (!telegramUrl.isNullOrBlank()) AppShareConfig.telegramUrl = telegramUrl
+        if (!instagramUrl.isNullOrBlank()) AppShareConfig.instagramUrl = instagramUrl
+        if (!supportUrl.isNullOrBlank()) AppShareConfig.supportUrl = supportUrl
         if (annEnabled != null) {
             val resolvedId = if (!annId.isNullOrBlank()) annId else "${annTitle}_${annMsg}".hashCode().toString()
             current = current.copy(
@@ -228,6 +311,14 @@ object RemoteConfigManager {
                 isAnnouncementDismissed = isAnnouncementDismissed(context, resolvedId)
             )
         }
+        current = current.copy(
+            featureDownloaderEnabled = featureDownloader ?: current.featureDownloaderEnabled,
+            featureAnimeEnabled = featureAnime ?: current.featureAnimeEnabled,
+            featureWatchlistSyncEnabled = featureWatchlistSync ?: current.featureWatchlistSyncEnabled,
+            featureSupportBannerEnabled = featureSupportBanner ?: current.featureSupportBannerEnabled,
+            supportBannerText = if (!supportBannerText.isNullOrBlank()) supportBannerText else current.supportBannerText,
+            supportBannerUrl = if (!supportBannerUrl.isNullOrBlank()) supportBannerUrl else current.supportBannerUrl
+        )
         _configState.value = current
     }
 

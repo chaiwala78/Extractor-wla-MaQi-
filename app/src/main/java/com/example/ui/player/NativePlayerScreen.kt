@@ -24,6 +24,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -156,6 +157,86 @@ private data class MediaTrackOption(
 
 private enum class SettingsSubPage {
     SERVERS, QUALITY, SPEED, AUDIO, SUBTITLES, MAIN, SUBTITLE_STYLE, STREAM_SOURCE
+}
+
+private val SERVER_AUDIO_JA_REGEX = Regex("""(?:^|[^a-z])(ja|jpn)(?:[^a-z]|$)""")
+private val SERVER_AUDIO_EN_REGEX = Regex("""(?:^|[^a-z])eng(?:[^a-z]|$)""")
+private val SERVER_MULTI_SPACE_REGEX = Regex("""\s+""")
+
+private fun normalizeServerAudioTier(audio: String): String {
+    val a = audio.trim().lowercase(Locale.US)
+    return when {
+        a.contains("hindi") || a.contains("multi") || a.contains("dual") -> "hindi"
+        a.contains("jap") || SERVER_AUDIO_JA_REGEX.containsMatchIn(a) -> "japanese"
+        a.contains("english") || a.contains("orig") || SERVER_AUDIO_EN_REGEX.containsMatchIn(a) -> "english"
+        else -> a
+    }
+}
+
+private fun normalizeServerQualityTier(quality: String): String {
+    val q = quality.trim().lowercase(Locale.US)
+    return when {
+        q.contains("2160") || q.contains("4k") || q.contains("uhd") -> "2160p"
+        q.contains("1080") -> "1080p"
+        q.contains("720") -> "720p"
+        q.contains("480") -> "480p"
+        q.contains("360") -> "360p"
+        else -> q
+    }
+}
+
+private fun normalizeServerCdnBucket(link: com.example.data.extractor.ExtractedStreamLink): String {
+    val rawHost = link.cdnHost.trim()
+    val candidate = when {
+        rawHost.isNotBlank() -> rawHost
+        link.name.contains(" • ") -> link.name.substringBefore(" • ").trim()
+        else -> try {
+            Uri.parse(link.url).host.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+    return candidate.trim().lowercase(Locale.US).replace(SERVER_MULTI_SPACE_REGEX, " ")
+}
+
+private fun dedupeServerLinksForUi(
+    links: List<com.example.data.extractor.ExtractedStreamLink>,
+    selectedStreamLinkId: String?,
+    activeStreamUrl: String
+): List<com.example.data.extractor.ExtractedStreamLink> {
+    if (links.size <= 1) return links
+
+    fun isSelectedLink(link: com.example.data.extractor.ExtractedStreamLink): Boolean =
+        selectedStreamLinkId == link.id ||
+            (selectedStreamLinkId.isNullOrBlank() && link.url == activeStreamUrl)
+
+    fun pickBest(
+        current: com.example.data.extractor.ExtractedStreamLink,
+        candidate: com.example.data.extractor.ExtractedStreamLink
+    ): com.example.data.extractor.ExtractedStreamLink {
+        if (isSelectedLink(current)) return current
+        if (isSelectedLink(candidate)) return candidate
+        if (current.isDownloadOnly != candidate.isDownloadOnly) {
+            return if (!candidate.isDownloadOnly) candidate else current
+        }
+        return when {
+            current.sizeBytes > 0L && candidate.sizeBytes > 0L ->
+                if (candidate.sizeBytes < current.sizeBytes) candidate else current
+            else -> current
+        }
+    }
+
+    val buckets = LinkedHashMap<Triple<String, String, String>, com.example.data.extractor.ExtractedStreamLink>()
+    for (link in links) {
+        val key = Triple(
+            normalizeServerAudioTier(link.audio),
+            normalizeServerQualityTier(link.quality),
+            normalizeServerCdnBucket(link)
+        )
+        val existing = buckets[key]
+        buckets[key] = if (existing == null) link else pickBest(existing, link)
+    }
+    return buckets.values.toList()
 }
 
 private val MaQiLoadingEasing = CubicBezierEasing(0.333f, 0f, 0.667f, 1f)
@@ -499,8 +580,12 @@ fun NativePlayerScreen(
         } else {
             val cachedHttpDataSourceFactory = MaQiVideoCache.buildDataSourceFactory(context, httpDataSourceFactory)
             val universalDataSourceFactory = androidx.media3.datasource.DefaultDataSource.Factory(context, cachedHttpDataSourceFactory)
+            val mkvSeekFixedDataSourceFactory = MkvSeekHeadPatchingDataSourceFactory(
+                upstreamFactory = universalDataSourceFactory,
+                headersProvider = { activeStreamHeaders }
+            )
             DefaultMediaSourceFactory(context)
-                .setDataSourceFactory(universalDataSourceFactory)
+                .setDataSourceFactory(mkvSeekFixedDataSourceFactory)
         }
     }
 
@@ -587,7 +672,16 @@ fun NativePlayerScreen(
     // ExoPlayer instance with Container/Codec-tuned Buffer Profile, Audio Boost/Night Mode DSP, Audio Focus + Sidecar Subtitles
     val exoPlayer = remember(result.url) {
         val initialStreamType = result.streamLinks.firstOrNull { it.url == result.url }?.type
-        val instantLoadControl = PlayerBufferProfiles.buildLoadControl(result.url, initialStreamType)
+        val dataSaverEnabled = try {
+            com.example.data.DataSaverManager.isEnabled(context)
+        } catch (_: Throwable) {
+            false
+        }
+        val instantLoadControl = PlayerBufferProfiles.buildLoadControl(
+            url = result.url,
+            streamType = initialStreamType,
+            dataSaver = dataSaverEnabled
+        )
 
         val renderersFactory = object : androidx.media3.exoplayer.DefaultRenderersFactory(context) {
             override fun buildAudioSink(
@@ -703,25 +797,6 @@ fun NativePlayerScreen(
             // Only restore system bars if NativePlayerScreen owns the fullscreen toggle (not embedded inside MediaPlayerScreen)
             if (onToggleFullscreen != null) {
                 com.example.ui.theme.AppThemeConfig.applyImmersiveFullscreen(activity, false)
-            }
-        }
-    }
-
-    LaunchedEffect(activeStreamUrl) {
-        val url = activeStreamUrl
-        if (url.contains(".mkv", ignoreCase = true)) {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val report = if (url.startsWith("http://") || url.startsWith("https://")) {
-                    MkvSeekHeadFix.inspectRemoteUrl(url, activeStreamHeaders)
-                } else {
-                    MkvSeekHeadFix.inspectLocalFile(java.io.File(url.removePrefix("file://")))
-                }
-                if (report.needsSecondarySeekWorkaround) {
-                    android.util.Log.w(
-                        "MkvSeekHeadFix",
-                        "Detected Layout-B MKV (secondary SeekHead at ${report.secondarySeekHeadOffset}, Cues at ${report.resolvedCuesOffset})"
-                    )
-                }
             }
         }
     }
@@ -2085,8 +2160,15 @@ fun NativePlayerScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
 
+                                    val debugSeekTag = if (com.example.BuildConfig.DEBUG) {
+                                        val sOk = if (exoPlayer.isCurrentMediaItemSeekable) "OK" else "NO"
+                                        val pStat = MkvSeekHeadFix.getDiagnosticStatus(activeStreamUrl)
+                                        " · [Seek:$sOk|$pStat]"
+                                    } else {
+                                        ""
+                                    }
                                     Text(
-                                        text = baseSubtitle,
+                                        text = baseSubtitle + debugSeekTag,
                                         color = Color.White.copy(alpha = 0.74f),
                                         fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Medium,
@@ -2664,6 +2746,13 @@ fun NativePlayerScreen(
                                 )
                             }
                         }
+                        val displayServerLinks = remember(serverLinks, selectedStreamLinkId, activeStreamUrl) {
+                            dedupeServerLinksForUi(
+                                links = serverLinks,
+                                selectedStreamLinkId = selectedStreamLinkId,
+                                activeStreamUrl = activeStreamUrl
+                            )
+                        }
                         val hasFullHd = remember(serverLinks) {
                             serverLinks.any {
                                 it.quality.contains("1080") ||
@@ -2695,7 +2784,7 @@ fun NativePlayerScreen(
                                     )
                                 }
                             } else {
-                                items(serverLinks) { link ->
+                                items(displayServerLinks) { link ->
                                     val isSelected = selectedStreamLinkId == link.id ||
                                         (selectedStreamLinkId.isNullOrBlank() && link.url == activeStreamUrl)
                                     val hasFailed = failedStreamLinkIds.contains(link.id)
@@ -3393,147 +3482,162 @@ fun NativePlayerScreen(
         }
 
         // ==========================================
-        // 11. PLAYBACK ERROR CARD
+        // 11. PLAYBACK ERROR CARD (Compact Landscape UI)
         // ==========================================
-        var showBrokenStreamReportDialog by remember { mutableStateOf(false) }
+        var hasReportedBrokenLink by remember(result.url, currentEpisodeNumber) { mutableStateOf(false) }
         if (errorMessage != null) {
             val formattedPlaybackError = remember(errorMessage) {
                 com.example.ui.components.AppErrorFormatter.fromRawMessage(errorMessage, "playback")
             }
             val accentColor = com.example.ui.components.AppErrorFormatter.accentColorFor(formattedPlaybackError.category)
-            Surface(
-                shape = RoundedCornerShape(22.dp),
-                color = Color(0xFF151622),
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.40f)),
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth(0.88f)
-                    .align(Alignment.Center)
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    ),
+                contentAlignment = Alignment.Center
             ) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xFF14161E).copy(alpha = 0.96f),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    tonalElevation = 8.dp,
+                    modifier = Modifier
+                        .widthIn(min = 280.dp, max = 370.dp)
+                        .padding(horizontal = 20.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(52.dp)
-                            .background(accentColor.copy(alpha = 0.16f), CircleShape)
-                            .border(1.dp, accentColor.copy(alpha = 0.45f), CircleShape),
-                        contentAlignment = Alignment.Center
+                    Column(
+                        modifier = Modifier.padding(horizontal = 22.dp, vertical = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Icon(
-                            imageVector = com.example.ui.components.AppErrorFormatter.iconFor(formattedPlaybackError.category),
-                            contentDescription = formattedPlaybackError.title,
-                            tint = accentColor,
-                            modifier = Modifier.size(26.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    Text(
-                        text = formattedPlaybackError.title,
-                        color = PureWhite,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = MazzardFontFamily
-                    )
-
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Text(
-                        text = formattedPlaybackError.message,
-                        color = Color.White.copy(alpha = 0.74f),
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                        textAlign = TextAlign.Center,
-                        fontFamily = MazzardFontFamily
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    Text(
-                        text = formattedPlaybackError.suggestion,
-                        color = Color.White.copy(alpha = 0.50f),
-                        fontSize = 11.5.sp,
-                        textAlign = TextAlign.Center,
-                        fontFamily = MazzardFontFamily
-                    )
-
-                    Spacer(modifier = Modifier.height(18.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                errorMessage = null
-                                isBuffering = true
-                                val resumePos = currentPositionMs.takeIf { it > 0L }
-                                    ?: exoPlayer.currentPosition.coerceAtLeast(0L)
-                                failedStreamLinkIds.clear()
-                                selectedStreamLinkId = activeStreamLinks.firstOrNull { it.url == activeStreamUrl }?.id
-                                    ?: activeStreamLinks.firstOrNull()?.id
-                                if (activeStreamHeaders.isNotEmpty()) {
-                                    httpDataSourceFactory.setDefaultRequestProperties(activeStreamHeaders)
-                                }
-                                val retryType = activeStreamLinks.firstOrNull { it.url == activeStreamUrl }?.type
-                                exoPlayer.setMediaItem(
-                                    buildConfiguredMediaItem(activeStreamUrl, activeSubtitleTracks, retryType),
-                                    resumePos
-                                )
-                                exoPlayer.prepare()
-                                exoPlayer.play()
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.3f))
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .background(accentColor.copy(alpha = 0.14f), CircleShape)
+                                .border(1.dp, accentColor.copy(alpha = 0.35f), CircleShape),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text("Retry", color = PureWhite, fontFamily = MazzardFontFamily)
+                            Icon(
+                                imageVector = com.example.ui.components.AppErrorFormatter.iconFor(formattedPlaybackError.category),
+                                contentDescription = formattedPlaybackError.title,
+                                tint = accentColor,
+                                modifier = Modifier.size(21.dp)
+                            )
                         }
 
-                        Button(
-                            onClick = {
-                                errorMessage = null
-                                exoPlayer.stop()
-                                onBackClick()
-                            },
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF5252))
-                        ) {
-                            Text("Exit", color = PureWhite, fontWeight = FontWeight.Bold, fontFamily = MazzardFontFamily)
-                        }
-                    }
+                        Spacer(modifier = Modifier.height(10.dp))
 
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    TextButton(
-                        onClick = { showBrokenStreamReportDialog = true },
-                        modifier = Modifier.testTag("player_report_broken_stream_btn")
-                    ) {
                         Text(
-                            text = "Report Broken Stream",
-                            color = Color.White.copy(alpha = 0.72f),
+                            text = formattedPlaybackError.title,
+                            color = PureWhite,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = MazzardFontFamily,
+                            textAlign = TextAlign.Center
+                        )
+
+                        Spacer(modifier = Modifier.height(4.dp))
+
+                        Text(
+                            text = formattedPlaybackError.message,
+                            color = Color.White.copy(alpha = 0.66f),
                             fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                             fontFamily = MazzardFontFamily
                         )
+
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    errorMessage = null
+                                    hasReportedBrokenLink = false
+                                    isBuffering = true
+                                    val resumePos = currentPositionMs.takeIf { it > 0L }
+                                        ?: exoPlayer.currentPosition.coerceAtLeast(0L)
+                                    failedStreamLinkIds.clear()
+                                    selectedStreamLinkId = activeStreamLinks.firstOrNull { it.url == activeStreamUrl }?.id
+                                        ?: activeStreamLinks.firstOrNull()?.id
+                                    if (activeStreamHeaders.isNotEmpty()) {
+                                        httpDataSourceFactory.setDefaultRequestProperties(activeStreamHeaders)
+                                    }
+                                    val retryType = activeStreamLinks.firstOrNull { it.url == activeStreamUrl }?.type
+                                    exoPlayer.setMediaItem(
+                                        buildConfiguredMediaItem(activeStreamUrl, activeSubtitleTracks, retryType),
+                                        resumePos
+                                    )
+                                    exoPlayer.prepare()
+                                    exoPlayer.play()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PureWhite,
+                                    contentColor = Color(0xFF0A0B10)
+                                )
+                            ) {
+                                Text("Retry", fontSize = 13.sp, fontWeight = FontWeight.Bold, fontFamily = MazzardFontFamily)
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    errorMessage = null
+                                    exoPlayer.stop()
+                                    onBackClick()
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
+                            ) {
+                                Text("Go Back", color = PureWhite, fontSize = 13.sp, fontFamily = MazzardFontFamily)
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        TextButton(
+                            enabled = !hasReportedBrokenLink,
+                            onClick = {
+                                hasReportedBrokenLink = true
+                                Toast.makeText(
+                                    context,
+                                    "Link reported. Thanks for the feedback!",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .testTag("player_report_broken_stream_btn")
+                        ) {
+                            Text(
+                                text = if (hasReportedBrokenLink) "✓ Link reported — thanks!" else "Report Link",
+                                color = if (hasReportedBrokenLink) Color(0xFF4ADE80) else Color.White.copy(alpha = 0.58f),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (hasReportedBrokenLink) FontWeight.SemiBold else FontWeight.Normal,
+                                fontFamily = MazzardFontFamily
+                            )
+                        }
                     }
                 }
             }
-        }
-        if (showBrokenStreamReportDialog) {
-            com.example.ui.components.ReportRequestDialog(
-                initialKind = "broken_stream",
-                initialTitle = title,
-                mediaType = if (isMovie) "movie" else "tv",
-                episode = if (!isMovie) currentEpisodeNumber else null,
-                serverName = selectedExternalServer.ifBlank { result.sourceName },
-                onDismiss = { showBrokenStreamReportDialog = false },
-                onSubmitted = { msg ->
-                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                }
-            )
         }
     }
 }

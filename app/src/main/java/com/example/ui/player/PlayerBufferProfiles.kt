@@ -28,11 +28,18 @@ object PlayerBufferProfiles {
         "hls" to BufferProfile("hls", 12_000, 45_000, 800, 1_500, true)
     )
 
+    private const val DATA_SAVER_MIN_BUFFER_MS = 10_000
+    private const val DATA_SAVER_MAX_BUFFER_MS = 25_000
+
     private val HEVC_REGEX = Regex("""x265|h\.?265|hevc|10bit""", RegexOption.IGNORE_CASE)
 
     fun isHevcUrl(url: String): Boolean = HEVC_REGEX.containsMatchIn(url)
 
-    fun resolveProfile(url: String, streamType: String? = null): BufferProfile {
+    fun resolveProfile(
+        url: String,
+        streamType: String? = null,
+        dataSaver: Boolean = false
+    ): BufferProfile {
         val lower = url.lowercase()
         val isHevc = isHevcUrl(lower)
         val type = streamType?.lowercase().orEmpty()
@@ -47,11 +54,24 @@ object PlayerBufferProfiles {
             isHevc -> "mp4-hevc"
             else -> "hls"
         }
-        return PROFILES[key] ?: PROFILES.getValue("hls")
+        val base = PROFILES[key] ?: PROFILES.getValue("hls")
+        return if (dataSaver) {
+            base.copy(
+                id = "${base.id}-saver",
+                minBufferMs = minOf(base.minBufferMs, DATA_SAVER_MIN_BUFFER_MS),
+                maxBufferMs = minOf(base.maxBufferMs, DATA_SAVER_MAX_BUFFER_MS)
+            )
+        } else {
+            base
+        }
     }
 
-    fun buildLoadControl(url: String, streamType: String? = null): DefaultLoadControl {
-        val profile = resolveProfile(url, streamType)
+    fun buildLoadControl(
+        url: String,
+        streamType: String? = null,
+        dataSaver: Boolean = false
+    ): DefaultLoadControl {
+        val profile = resolveProfile(url, streamType, dataSaver)
         return DefaultLoadControl.Builder()
             .setBufferDurationsMs(
                 profile.minBufferMs,

@@ -70,6 +70,7 @@ import com.example.ui.components.AppErrorCategory
 import com.example.ui.components.AppErrorFormatter
 import com.example.ui.components.AppErrorInfo
 import com.example.ui.components.DownloadWatchStatus
+import com.example.ui.components.MaQiAdUnlockDialog
 import com.example.ui.components.MaQiAshDisintegrationBox
 import com.example.ui.components.MaQiErrorDialog
 import com.example.ui.components.MaQiToaster
@@ -167,14 +168,19 @@ fun DownloadsScreen(
     val continueWatchingList by animeDao.getContinueWatchingList().collectAsState(initial = emptyList())
     val activeDownloadsMap by DownloadManager.activeDownloads.collectAsState()
     val isQueueRestored by DownloadManager.queueRestored.collectAsState()
+    val parallelUnlockUntilMs by DownloadManager.parallelUnlockUntilMs.collectAsState()
+    val parallelEnabled by DownloadManager.parallelEnabled.collectAsState()
 
     LaunchedEffect(Unit) {
+        DownloadManager.initParallelPrefs(context)
         DownloadManager.restorePersistedDownloads(context)
     }
 
-    val isParallelUnlocked = false
-    val isParallelActive = false
-    val parallelHoursLeft = 0
+    val isParallelUnlocked = parallelUnlockUntilMs > System.currentTimeMillis()
+    val isParallelActive = isParallelUnlocked && parallelEnabled
+    val parallelHoursLeft = remember(parallelUnlockUntilMs) {
+        DownloadManager.remainingParallelUnlockHours(context)
+    }
 
     LaunchedEffect(allDbDownloads, isQueueRestored) {
         if (!isQueueRestored) return@LaunchedEffect
@@ -249,9 +255,19 @@ fun DownloadsScreen(
     var showManageMenu by remember { mutableStateOf(false) }
     var disintegratingDownloadId by remember { mutableStateOf<String?>(null) }
     var selectedFailedDownload by remember { mutableStateOf<DownloadProgress?>(null) }
+    var showParallelAdDialog by remember { mutableStateOf(false) }
 
     val handleParallelToggle: () -> Unit = {
-        MaQiToaster.info("Downloads run sequentially in FIFO queue for reliability")
+        if (!DownloadManager.isParallelUnlocked(context)) {
+            showParallelAdDialog = true
+        } else {
+            val nextEnabled = !parallelEnabled
+            DownloadManager.setParallelEnabled(context, nextEnabled)
+            MaQiToaster.info(
+                if (nextEnabled) "3x Parallel Downloads enabled"
+                else "Switched to 1x queue"
+            )
+        }
     }
 
     // Hoisted LazyListState preserves exact scroll position when returning from Series Details
@@ -875,6 +891,23 @@ fun DownloadsScreen(
             )
         }
 
+        // 24h 3x Parallel Downloads Unlock Ad Dialog
+        if (showParallelAdDialog) {
+            MaQiAdUnlockDialog(
+                onUnlocked = {
+                    showParallelAdDialog = false
+                    DownloadManager.grantParallelUnlock(context)
+                    MaQiToaster.success("3x Parallel Downloads unlocked for 24h!")
+                },
+                onDismiss = { showParallelAdDialog = false },
+                titleOverride = "Unlock 3x Parallel Downloads",
+                badgeOverride = "24 Hours • Up to 3 at Once",
+                messageOverride = "View one quick sponsor page to download up to 3 episodes or movies simultaneously for 24 hours.",
+                ctaLabelOverride = "Unlock 3x Downloads",
+                subtitleOverride = "Sandboxed view • 3x downloads for 24h after unlock",
+                grantGlobalPass = false
+            )
+        }
     }
 }
 
@@ -1022,8 +1055,17 @@ private fun SeriesDownloadOptionsSheet(
                 }
             }
 
-            // 2. Queue Mode Info
-            val parallelSubtitle = "Sequential FIFO queue for reliable downloads"
+            // 2. Multiple Downloads (3x Parallel • 24h ad unlock)
+            val parallelSubtitle = when {
+                isParallelUnlocked && isParallelEnabled && hoursLeft > 0 ->
+                    "Active • ${hoursLeft}h remaining"
+                isParallelUnlocked && isParallelEnabled ->
+                    "Active • Up to 3 episodes at once"
+                isParallelUnlocked ->
+                    "1x queue • Tap to turn on 3x (${hoursLeft}h left)"
+                else ->
+                    "Watch 1 quick ad to unlock for 24h"
+            }
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1071,7 +1113,7 @@ private fun SeriesDownloadOptionsSheet(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.Speed,
+                            imageVector = if (isParallelUnlocked) Icons.Filled.Speed else Icons.Filled.Lock,
                             contentDescription = null,
                             tint = if (isParallelUnlocked && isParallelEnabled) themeColor else PureWhite,
                             modifier = Modifier.size(19.dp)

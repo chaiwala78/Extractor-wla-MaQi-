@@ -30,6 +30,8 @@ data class HomeCachedData(
     val popularMovies: List<Anime> = emptyList(),
     val homeCategories: Map<String, List<Anime>> = emptyMap(),
     val heroItems: List<Anime> = emptyList(),
+    val iconicCollections: List<com.example.data.api.CuratedCollection> = emptyList(),
+    val cacheVersion: Int = 0,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -42,7 +44,7 @@ class HomeContentCache private constructor(private val context: Context) {
 
     companion object {
         private const val TAG = "HomeContentCache"
-        private const val CACHE_FILE_NAME = "home_content_cache_v1.json.gz"
+        private const val CACHE_FILE_NAME = "home_content_cache_v2.json.gz"
         private const val PREFS_NAME = "home_content_cache_meta"
         private const val KEY_LAST_FETCH_TIME = "last_home_fetch_time"
 

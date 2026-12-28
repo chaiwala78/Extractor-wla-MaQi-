@@ -20,7 +20,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material3.*
@@ -679,35 +678,48 @@ fun ProfileSettingsGroup(
 
             HorizontalDivider(color = Color(0xFF232427), thickness = 1.dp)
 
-            var selectedStorageKey by remember {
-                mutableStateOf(com.example.data.downloader.DownloadStorage.getSelectedLocationKey(context))
+            LaunchedEffect(context) {
+                com.example.data.DataSaverManager.init(context)
             }
-            var showDownloadLocationDialog by remember { mutableStateOf(false) }
-            val currentStorageOption = remember(context, selectedStorageKey) {
-                com.example.data.downloader.DownloadStorage.getSelectedOption(context)
+            val dataSaverEnabled by com.example.data.DataSaverManager.isEnabled.collectAsState()
+            val dsThemeColor = com.example.ui.theme.LocalThemeColor.current
+            val dsOnThemeColor = com.example.ui.theme.LocalOnThemeColor.current
+            val dataSaverSubtitle = if (dataSaverEnabled) {
+                "Max 1080p • Smaller files, no 4K"
+            } else {
+                "Off • Full 4K & HD quality"
+            }
+            val toggleDataSaver: (Boolean) -> Unit = { newValue ->
+                triggerHaptic()
+                com.example.data.DataSaverManager.setEnabled(context, newValue)
+                com.example.ui.components.MaQiToaster.info(
+                    if (newValue) "Data Saver ON • Max 1080p" else "Data Saver OFF • Full quality"
+                )
             }
 
             ProfileRowWithIconAndText(
-                title = "Download Location",
-                subtitle = "${currentStorageOption.label} • ${com.example.data.downloader.DownloadStorage.formatFreeGb(currentStorageOption.availableBytes)}",
-                icon = Icons.Default.Dns,
-                onClick = {
-                    triggerHaptic()
-                    showDownloadLocationDialog = true
+                title = "Data Saver",
+                subtitle = dataSaverSubtitle,
+                icon = if (dataSaverEnabled) Icons.Default.DataSaverOn else Icons.Default.DataSaverOff,
+                iconTint = if (dataSaverEnabled) dsThemeColor else Color(0xFFA1A2AA),
+                showChevron = false,
+                modifier = Modifier.testTag("data_saver_row"),
+                onClick = { toggleDataSaver(!dataSaverEnabled) },
+                rightContent = {
+                    Switch(
+                        checked = dataSaverEnabled,
+                        onCheckedChange = { toggleDataSaver(it) },
+                        modifier = Modifier.testTag("data_saver_switch"),
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = dsOnThemeColor,
+                            checkedTrackColor = dsThemeColor,
+                            uncheckedThumbColor = Color(0xFF94A3B8),
+                            uncheckedTrackColor = MaQiDesign.CardElevated,
+                            uncheckedBorderColor = Color(0xFF475569)
+                        )
+                    )
                 }
             )
-
-            if (showDownloadLocationDialog) {
-                com.example.ui.components.DownloadStorageLocationDialog(
-                    selectedKey = selectedStorageKey,
-                    onSelect = { option ->
-                        com.example.data.downloader.DownloadStorage.setSelectedLocationKey(context, option.key)
-                        selectedStorageKey = option.key
-                        showDownloadLocationDialog = false
-                    },
-                    onDismiss = { showDownloadLocationDialog = false }
-                )
-            }
 
             HorizontalDivider(color = Color(0xFF232427), thickness = 1.dp)
 
@@ -902,20 +914,6 @@ fun ProfileSettingsGroup(
         border = BorderStroke(1.dp, CardBorderColor)
     ) {
         Column {
-            var showRequestDialog by remember { mutableStateOf(false) }
-
-            ProfileRowWithIconAndText(
-                title = stringResource(R.string.title_request_content),
-                subtitle = stringResource(R.string.subtitle_request_content),
-                icon = Icons.AutoMirrored.Filled.PlaylistAdd,
-                onClick = {
-                    triggerHaptic()
-                    showRequestDialog = true
-                }
-            )
-
-            HorizontalDivider(color = Color(0xFF232427), thickness = 1.dp)
-
             ProfileRowWithIconAndText(
                 title = stringResource(R.string.title_user_guide),
                 subtitle = stringResource(R.string.subtitle_user_guide),
@@ -956,16 +954,6 @@ fun ProfileSettingsGroup(
                     onOpenSubScreen("DEVELOPERS")
                 }
             )
-
-            if (showRequestDialog) {
-                com.example.ui.components.ReportRequestDialog(
-                    initialKind = "request",
-                    onDismiss = { showRequestDialog = false },
-                    onSubmitted = { msg ->
-                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                    }
-                )
-            }
         }
     }
 

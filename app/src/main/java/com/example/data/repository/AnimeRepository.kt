@@ -22,6 +22,17 @@ import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import java.util.concurrent.TimeUnit
 
+data class StarDetailData(
+    val id: Int,
+    val name: String,
+    val profileUrl: String?,
+    val department: String?,
+    val birthday: String?,
+    val placeOfBirth: String?,
+    val biography: String?,
+    val credits: List<Anime>
+)
+
 /**
  * Repository for Home Screen media (Movies, TV Series, Curated Collections via Cloudflare Worker TMDB Proxy)
  * and persistent local state (Room Database Watchlist & Continue Watching).
@@ -500,6 +511,84 @@ class AnimeRepository(context: Context) {
         } catch (e: Exception) {
             Log.w("AnimeRepository", "Error fetching TMDB trending day p$page: ${e.message}")
             emptyList()
+        }
+    }
+
+    suspend fun getTrendingStarsWeek(limit: Int = 12): List<com.example.data.moviebox.MovieBoxCastMember> = withContext(Dispatchers.IO) {
+        try {
+            tmdbService.getTrendingPeopleWeek(page = 1).results
+                .orEmpty()
+                .filter {
+                    it.adult != true &&
+                        !it.name.isNullOrBlank() &&
+                        !it.profile_path.isNullOrBlank() &&
+                        (it.known_for_department.isNullOrBlank() || it.known_for_department.equals("Acting", ignoreCase = true))
+                }
+                .distinctBy { it.id }
+                .take(limit)
+                .map { person ->
+                    com.example.data.moviebox.MovieBoxCastMember(
+                        name = person.name!!.trim(),
+                        character = "Trending",
+                        avatarUrl = "https://image.tmdb.org/t/p/w342${person.profile_path}",
+                        personId = person.id
+                    )
+                }
+        } catch (e: Exception) {
+            Log.w("AnimeRepository", "Error fetching TMDB trending stars: ${e.message}")
+            emptyList()
+        }
+    }
+
+    suspend fun getPersonDetails(personId: Int): StarDetailData? = withContext(Dispatchers.IO) {
+        if (personId <= 0) return@withContext null
+        try {
+            val details = tmdbService.getPersonDetails(personId)
+            val credits = details.combined_credits?.cast
+                .orEmpty()
+                .filter { item ->
+                    item.adult != true &&
+                        !item.poster_path.isNullOrBlank() &&
+                        (item.media_type == null || item.media_type == "movie" || item.media_type == "tv")
+                }
+                .sortedByDescending { it.popularity ?: 0.0 }
+                .distinctBy { item ->
+                    val resolvedType = item.media_type ?: if (item.title != null && item.name == null) "movie" else "tv"
+                    "${resolvedType}_${item.id}"
+                }
+                .take(60)
+                .map { item ->
+                    val resolvedType = item.media_type ?: if (item.title != null && item.name == null) "movie" else "tv"
+                    mapTmdbItemToAnime(
+                        com.example.data.api.TmdbItem(
+                            id = item.id,
+                            title = item.title,
+                            name = item.name,
+                            poster_path = item.poster_path,
+                            backdrop_path = item.backdrop_path,
+                            release_date = item.release_date,
+                            first_air_date = item.first_air_date,
+                            vote_average = item.vote_average,
+                            media_type = resolvedType,
+                            genre_ids = item.genre_ids,
+                            adult = item.adult
+                        )
+                    )
+                }
+
+            StarDetailData(
+                id = details.id,
+                name = details.name?.trim().orEmpty(),
+                profileUrl = details.profile_path?.takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w500$it" },
+                department = details.known_for_department?.takeIf { it.isNotBlank() },
+                birthday = details.birthday?.takeIf { it.isNotBlank() },
+                placeOfBirth = details.place_of_birth?.takeIf { it.isNotBlank() },
+                biography = details.biography?.takeIf { it.isNotBlank() },
+                credits = credits
+            )
+        } catch (e: Exception) {
+            Log.w("AnimeRepository", "Error fetching TMDB person details ($personId): ${e.message}")
+            null
         }
     }
 
@@ -1056,6 +1145,46 @@ class AnimeRepository(context: Context) {
         }
     }
 
+    suspend fun getTmdbRecommendations(tmdbId: Int, isMovie: Boolean): List<Anime> = withContext(Dispatchers.IO) {
+        if (tmdbId <= 0) return@withContext emptyList()
+        try {
+            val cleanId = if (tmdbId >= 10_000_000) tmdbId - 10_000_000 else tmdbId
+            val raw = if (isMovie) {
+                tmdbService.getMovieRecommendations(cleanId).results
+            } else {
+                tmdbService.getTvRecommendations(cleanId).results
+            }
+            raw.orEmpty()
+                .filter { it.media_type != "person" && (!it.poster_path.isNullOrBlank() || !it.backdrop_path.isNullOrBlank()) }
+                .map { item ->
+                    val resolvedType = item.media_type ?: if (isMovie) "movie" else "tv"
+                    mapTmdbItemToAnime(item.copy(media_type = resolvedType))
+                }
+                .distinctBy { it.id }
+        } catch (e: Exception) {
+            Log.w("AnimeRepository", "TMDB recommendations unavailable for ${if (isMovie) "movie" else "tv"}/$tmdbId: ${e.message}")
+            emptyList()
+        }
+    }
+
+    suspend fun getTmdbCollection(collectionId: Int): com.example.data.api.TmdbCollectionResponse? = withContext(Dispatchers.IO) {
+        if (collectionId <= 0) return@withContext null
+        try {
+            val response = tmdbService.getCollection(collectionId)
+            val validParts = response.parts.orEmpty().filter {
+                !it.poster_path.isNullOrBlank() || !it.backdrop_path.isNullOrBlank()
+            }
+            if (validParts.isEmpty() && response.poster_path.isNullOrBlank() && response.backdrop_path.isNullOrBlank()) {
+                null
+            } else {
+                response.copy(parts = validParts)
+            }
+        } catch (e: Exception) {
+            Log.w("AnimeRepository", "TMDB collection $collectionId unavailable: ${e.message}")
+            null
+        }
+    }
+
     suspend fun getAnimeByIds(ids: List<Int>): List<Anime> = withContext(Dispatchers.IO) {
         try {
             ids.mapNotNull { id -> getAnimeDetails(id) }
@@ -1084,6 +1213,34 @@ class AnimeRepository(context: Context) {
         pageIndex: Int,
         pageSize: Int = 10
     ): Pair<com.example.data.api.CuratedCollection?, List<Anime>> = withContext(Dispatchers.IO) {
+        if (collectionId.startsWith("tmdb_collection_")) {
+            val tmdbColId = collectionId.removePrefix("tmdb_collection_").toIntOrNull()
+                ?: return@withContext Pair(null, emptyList())
+            val col = getTmdbCollection(tmdbColId) ?: return@withContext Pair(null, emptyList())
+            val sortedParts = col.parts.orEmpty()
+                .sortedWith(compareBy<com.example.data.api.TmdbItem> { it.release_date?.ifBlank { null } ?: "9999-99-99" })
+            val bannerUrl = col.backdrop_path?.takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w780$it" }
+                ?: col.poster_path?.takeIf { it.isNotBlank() }?.let { "https://image.tmdb.org/t/p/w500$it" }
+            val meta = com.example.data.api.CuratedCollection(
+                id = collectionId,
+                title = col.name?.takeIf { it.isNotBlank() } ?: "Franchise Collection",
+                subtitle = "Iconic Franchise Collection",
+                badge = "COLLECTION",
+                banner_image = bannerUrl,
+                items = sortedParts.map { part ->
+                    com.example.data.api.CuratedCollectionItem(
+                        tmdb_id = part.id,
+                        media_type = "movie",
+                        type = "movie",
+                        title = part.title ?: part.original_title
+                    )
+                }
+            )
+            if (pageIndex > 0) return@withContext Pair(meta, emptyList())
+            val mappedParts = sortedParts.map { mapTmdbItemToAnime(it.copy(media_type = "movie")) }
+            return@withContext Pair(meta, mappedParts)
+        }
+
         val collection = CloudflareConfigManager.getCuratedCollectionById(collectionId)
             ?: return@withContext Pair(null, emptyList())
 

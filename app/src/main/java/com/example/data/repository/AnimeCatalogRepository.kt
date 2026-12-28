@@ -52,6 +52,21 @@ class AnimeCatalogRepository(private val context: Context) {
 
     private val cache = AnimeCatalogCache(context)
     private val fetchMutex = Mutex()
+    private val anilistFetchMutex = Mutex()
+
+    @Volatile
+    private var hindiMalIds: List<Int> = emptyList()
+
+    @Volatile
+    private var hindiShelvesCache: LinkedHashMap<String, List<Anime>> = LinkedHashMap()
+
+    @Volatile
+    private var allShelvesCache: LinkedHashMap<String, List<Anime>> = LinkedHashMap()
+
+    @Volatile
+    private var anilistPool: List<Anime> = emptyList()
+
+    private val detailsMemoryCache = java.util.concurrent.ConcurrentHashMap<Int, Anime>()
 
     private val moshi = Moshi.Builder()
         .add(KotlinJsonAdapterFactory())
@@ -89,86 +104,248 @@ class AnimeCatalogRepository(private val context: Context) {
 
     private val workerApi: AnimeWorkerService = retrofit.create(AnimeWorkerService::class.java)
 
-    fun hasCache(): Boolean = cache.hasMemoryCache() || cache.hasDiskCache()
+    fun hasCache(): Boolean = anilistPool.isNotEmpty() || cache.hasMemoryCache() || cache.hasDiskCache()
 
-    fun hasMemoryCache(): Boolean = cache.hasMemoryCache()
+    fun hasMemoryCache(): Boolean = anilistPool.isNotEmpty() || cache.hasMemoryCache()
 
     fun hasDiskCache(): Boolean = cache.hasDiskCache()
 
-    fun isCacheStale(): Boolean = cache.isCacheStale()
+    fun isCacheStale(): Boolean = anilistPool.isEmpty() && cache.isCacheStale()
 
-    /**
-     * Cache-First Flow:
-     * 1. Emits in-memory or persistent disk cached data immediately if present.
-     * 2. If cache is missing or stale (or forceRefresh is true), fetches fresh data from Cloudflare Worker in background.
-     * 3. Emits updated data on successful network refresh.
-     * 4. If refresh fails, preserves existing cache and does not crash.
-     */
-    fun getAnimeCatalogFlow(forceRefresh: Boolean = false): Flow<List<Anime>> = flow {
-        // Step 1: Check memory cache
-        if (cache.hasMemoryCache()) {
-            emit(cache.getMemoryCatalog())
-        } else if (cache.hasDiskCache()) {
-            // Step 2: Check persistent disk cache
-            val diskData = cache.loadFromDisk()
-            if (diskData.isNotEmpty()) {
-                emit(diskData)
+    // -------------------------------------------------------------
+    // ZERO-TMDB HINDI-FIRST ANIME LAYER (MyDubList + AniList + api.ani.zip)
+    // -------------------------------------------------------------
+
+    suspend fun getHindiMalIds(forceRefresh: Boolean = false): List<Int> {
+        if (!forceRefresh && hindiMalIds.isNotEmpty()) return hindiMalIds
+        val ids = com.example.data.anime.MyDubListService.getHindiMalIds(context, forceRefresh = forceRefresh)
+        hindiMalIds = ids
+        return ids
+    }
+
+    suspend fun loadHindiShelves(forceRefresh: Boolean = false): LinkedHashMap<String, List<Anime>> =
+        withContext(Dispatchers.IO) {
+            if (!forceRefresh && hindiShelvesCache.isNotEmpty()) {
+                return@withContext LinkedHashMap(hindiShelvesCache)
+            }
+            anilistFetchMutex.withLock {
+                if (!forceRefresh && hindiShelvesCache.isNotEmpty()) {
+                    return@withLock LinkedHashMap(hindiShelvesCache)
+                }
+                val ids = getHindiMalIds(forceRefresh = forceRefresh)
+                val shelves = com.example.data.anime.AniListAnimeService.fetchHindiShelves(ids)
+                if (shelves.isNotEmpty()) {
+                    hindiShelvesCache = shelves
+                    val flattened = shelves.values.flatten().distinctBy { it.id }
+                    anilistPool = (flattened + anilistPool).distinctBy { it.id }
+                }
+                LinkedHashMap(hindiShelvesCache)
             }
         }
 
-        // Step 3: Fetch from Cloudflare Worker if cache is missing, stale, or refresh forced
-        val needsRefresh = forceRefresh || !cache.hasMemoryCache() || cache.isCacheStale()
-        if (needsRefresh) {
-            val freshData = refreshFromNetworkInternal()
-            if (freshData.isNotEmpty()) {
-                emit(freshData)
+    suspend fun loadAllShelves(forceRefresh: Boolean = false): LinkedHashMap<String, List<Anime>> =
+        withContext(Dispatchers.IO) {
+            if (!forceRefresh && allShelvesCache.isNotEmpty()) {
+                return@withContext LinkedHashMap(allShelvesCache)
+            }
+            anilistFetchMutex.withLock {
+                if (!forceRefresh && allShelvesCache.isNotEmpty()) {
+                    return@withLock LinkedHashMap(allShelvesCache)
+                }
+                val shelves = com.example.data.anime.AniListAnimeService.fetchAllShelves()
+                if (shelves.isNotEmpty()) {
+                    allShelvesCache = shelves
+                    val flattened = shelves.values.flatten().distinctBy { it.id }
+                    anilistPool = (anilistPool + flattened).distinctBy { it.id }
+                }
+                LinkedHashMap(allShelvesCache)
+            }
+        }
+
+    suspend fun fetchFilteredAnimeRemote(
+        genre: String? = null,
+        format: String? = null,
+        sort: String = "POPULARITY_DESC",
+        page: Int = 1,
+        perPage: Int = 24,
+        hindiOnly: Boolean = true
+    ): List<Anime> = withContext(Dispatchers.IO) {
+        val ids = if (hindiOnly) getHindiMalIds() else null
+        val items = com.example.data.anime.AniListAnimeService.fetchFilteredAnime(
+            genre = genre,
+            format = format,
+            sort = sort,
+            page = page,
+            perPage = perPage,
+            hindiMalIds = ids,
+            markHindi = hindiOnly
+        )
+        if (items.isNotEmpty()) {
+            anilistPool = (anilistPool + items).distinctBy { it.id }
+        }
+        items
+    }
+
+    suspend fun searchAnimeRemote(
+        query: String,
+        genre: String? = null,
+        hindiOnly: Boolean = true
+    ): List<Anime> = withContext(Dispatchers.IO) {
+        val ids = if (hindiOnly) getHindiMalIds() else null
+        val remote = com.example.data.anime.AniListAnimeService.fetchSearchAnime(
+            query = query,
+            hindiMalIds = ids,
+            genre = genre
+        )
+        if (remote.isNotEmpty()) {
+            anilistPool = (anilistPool + remote).distinctBy { it.id }
+        }
+        remote
+    }
+
+    // -------------------------------------------------------------
+    // TOONWORLD4ALL DISK-CACHED HINDI ANIME LAYER (ZERO TMDB / ZERO /redirect/)
+    // -------------------------------------------------------------
+
+    fun peekToonWorldShelf(categoryId: Int, limit: Int = 12): List<Anime> {
+        return com.example.data.anime.ToonWorldCatalogCache.peekCategoryAnime(context, categoryId, limit = limit)
+    }
+
+    fun isToonWorldCategoryStale(categoryId: Int): Boolean {
+        return com.example.data.anime.ToonWorldCatalogCache.isCategoryStale(context, categoryId)
+    }
+
+    fun peekToonWorldCategorySnapshot(categoryId: Int): com.example.data.anime.ToonWorldCatalogCache.CachedCategorySnapshot? {
+        return com.example.data.anime.ToonWorldCatalogCache.peekCategory(context, categoryId)
+    }
+
+    suspend fun fetchToonWorldCategoryPage(
+        categoryId: Int,
+        page: Int = 1,
+        forceRefresh: Boolean = false
+    ): com.example.data.anime.ToonWorldLabService.ToonWorldPostsResult {
+        return com.example.data.anime.ToonWorldCatalogCache.fetchCategoryPage(
+            context = context,
+            categoryId = categoryId,
+            page = page,
+            forceRefresh = forceRefresh
+        )
+    }
+
+    fun peekToonWorldSearchShelf(cacheKey: String, limit: Int = 12): List<Anime> {
+        return com.example.data.anime.ToonWorldCatalogCache.peekSearchAnime(context, cacheKey, limit = limit)
+    }
+
+    fun isToonWorldSearchStale(cacheKey: String): Boolean {
+        return com.example.data.anime.ToonWorldCatalogCache.isSearchStale(context, cacheKey)
+    }
+
+    suspend fun fetchToonWorldSearchPage(
+        cacheKey: String,
+        categoryId: Int,
+        searchQuery: String,
+        page: Int = 1,
+        forceRefresh: Boolean = false
+    ): com.example.data.anime.ToonWorldLabService.ToonWorldPostsResult {
+        return com.example.data.anime.ToonWorldCatalogCache.fetchSearchPage(
+            context = context,
+            cacheKey = cacheKey,
+            categoryId = categoryId,
+            searchQuery = searchQuery,
+            page = page,
+            forceRefresh = forceRefresh
+        )
+    }
+
+    fun getToonWorldAnimeById(id: Int): Anime? {
+        return com.example.data.anime.ToonWorldCatalogCache.getAnimeById(context, id)
+    }
+
+    suspend fun getAnimeDetailsWithMappings(anilistId: Int): Anime? = withContext(Dispatchers.IO) {
+        if (com.example.data.anime.ToonWorldCatalogCache.isToonWorldId(anilistId)) {
+            return@withContext com.example.data.anime.ToonWorldCatalogCache.getAnimeById(context, anilistId)
+        }
+        detailsMemoryCache[anilistId]?.let { cached ->
+            if (cached.tmdbId != null && !cached.seasonsData.isNullOrEmpty()) {
+                return@withContext cached
+            }
+        }
+        val hindiSet = (hindiMalIds.ifEmpty { com.example.data.anime.MyDubListService.peekCachedIds(context) }).toSet()
+        val fetched = com.example.data.anime.AniListAnimeService.fetchAnimeDetailsWithMappings(
+            anilistId = anilistId,
+            hindiMalIds = hindiSet
+        )
+        if (fetched != null) {
+            detailsMemoryCache[anilistId] = fetched
+            anilistPool = (listOf(fetched) + anilistPool).distinctBy { it.id }
+            return@withContext fetched
+        }
+        detailsMemoryCache[anilistId]
+            ?: anilistPool.firstOrNull { it.id == anilistId }
+            ?: cache.getAnimeById(anilistId)
+    }
+
+    fun getAniListRecommendations(anilistId: Int): List<Anime> {
+        if (com.example.data.anime.ToonWorldCatalogCache.isToonWorldId(anilistId)) return emptyList()
+        return com.example.data.anime.AniListAnimeService.getCachedRecommendations(anilistId)
+    }
+
+    /**
+     * Cache-First Flow backed by MyDubList + AniList GraphQL (zero TMDB calls).
+     */
+    fun getAnimeCatalogFlow(forceRefresh: Boolean = false): Flow<List<Anime>> = flow {
+        val current = getCombinedCatalog()
+        if (current.isNotEmpty()) {
+            emit(current)
+        }
+        if (forceRefresh || anilistPool.isEmpty()) {
+            val fresh = refreshFromNetworkInternal()
+            if (fresh.isNotEmpty()) {
+                emit(fresh)
             }
         }
     }
 
+    private fun getCombinedCatalog(): List<Anime> {
+        val memWorker = if (cache.hasMemoryCache()) cache.getMemoryCatalog() else emptyList()
+        return (anilistPool + memWorker).distinctBy { it.id }
+    }
+
     /**
-     * Synchronous ensure loaded check. Guarantees memory cache is populated
-     * from disk or network before UI reads.
+     * Synchronous ensure loaded check backed by MyDubList + AniList GraphQL.
      */
     suspend fun ensureCatalogLoaded(): List<Anime> = withContext(Dispatchers.IO) {
+        if (anilistPool.isNotEmpty()) {
+            return@withContext getCombinedCatalog()
+        }
+        val shelves = loadHindiShelves(forceRefresh = false)
+        if (shelves.isNotEmpty()) {
+            return@withContext getCombinedCatalog()
+        }
         if (cache.hasMemoryCache()) {
             return@withContext cache.getMemoryCatalog()
         }
-
         if (cache.hasDiskCache()) {
             val diskData = cache.loadFromDisk()
-            if (diskData.isNotEmpty()) {
-                // If stale (older than 24h), trigger background refresh non-blockingly
-                if (cache.isCacheStale()) {
-                    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).run {
-                        try {
-                            refreshFromNetworkInternal()
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Background catalog refresh skipped/failed: ${e.message}")
-                        }
-                    }
-                }
-                return@withContext diskData
-            }
+            if (diskData.isNotEmpty()) return@withContext diskData
         }
-
-        // First launch: must fetch from network
         return@withContext refreshFromNetworkInternal()
     }
 
     /**
-     * Thread-safe network fetch with duplicate-request protection via Mutex.
+     * Thread-safe network fetch prioritizing MyDubList + AniList GraphQL.
      */
     suspend fun refreshFromNetwork(): List<Anime> = withContext(Dispatchers.IO) {
         refreshFromNetworkInternal()
     }
 
     private suspend fun refreshFromNetworkInternal(): List<Anime> = fetchMutex.withLock {
-        // Re-check memory in case another concurrent coroutine just finished fetching
-        if (cache.hasMemoryCache() && !cache.isCacheStale()) {
-            return cache.getMemoryCatalog()
+        val shelves = loadHindiShelves(forceRefresh = true)
+        if (shelves.isNotEmpty()) {
+            return getCombinedCatalog()
         }
 
+        // Legacy fallback only if AniList + Kitsu both fail completely
         val endpoints = AnimeCatalogConfig.getWorkerEndpoints(context)
         val lastEtag = cache.getLastEtag()
 
@@ -253,24 +430,36 @@ class AnimeCatalogRepository(private val context: Context) {
      */
     suspend fun getTrendingAnime(limit: Int = 40): List<Anime> {
         ensureCatalogLoaded()
+        val fromShelves = hindiShelvesCache["Trending Hindi Anime"]
+            ?: allShelvesCache["Trending Now"]
+        if (!fromShelves.isNullOrEmpty()) return fromShelves.take(limit)
+        if (anilistPool.isNotEmpty()) return anilistPool.take(limit)
         return cache.getTrending(limit)
     }
 
     /**
-     * Returns popular anime from local cache.
-     * ZERO network call.
+     * Returns popular anime from AniList Hindi pool or local cache.
      */
     suspend fun getPopularAnime(limit: Int = 40): List<Anime> {
         ensureCatalogLoaded()
+        val fromShelves = hindiShelvesCache["Trending Hindi Anime"]
+            ?: allShelvesCache["Trending Now"]
+        if (!fromShelves.isNullOrEmpty()) return fromShelves.take(limit)
+        if (anilistPool.isNotEmpty()) return anilistPool.take(limit)
         return cache.getPopular(limit)
     }
 
     /**
-     * Returns top-rated anime from local cache.
-     * ZERO network call.
+     * Returns top-rated anime from AniList Hindi pool or local cache.
      */
     suspend fun getTopRatedAnime(limit: Int = 40): List<Anime> {
         ensureCatalogLoaded()
+        val fromShelves = hindiShelvesCache["Top Rated Classics"]
+            ?: allShelvesCache["Top Rated Classics"]
+        if (!fromShelves.isNullOrEmpty()) return fromShelves.take(limit)
+        if (anilistPool.isNotEmpty()) {
+            return anilistPool.sortedByDescending { it.averageScore ?: 0 }.take(limit)
+        }
         return cache.getTopRated(limit)
     }
 
@@ -287,6 +476,12 @@ class AnimeCatalogRepository(private val context: Context) {
      */
     suspend fun getAnimeCategories(): Map<String, List<Anime>> {
         ensureCatalogLoaded()
+        if (hindiShelvesCache.isNotEmpty()) {
+            return LinkedHashMap(hindiShelvesCache)
+        }
+        if (allShelvesCache.isNotEmpty()) {
+            return LinkedHashMap(allShelvesCache)
+        }
         val all = cache.getMemoryCatalog()
 
         val map = LinkedHashMap<String, List<Anime>>()
@@ -367,14 +562,34 @@ class AnimeCatalogRepository(private val context: Context) {
      * Returns all animation catalog items for 3-column endless scroll.
      */
     fun getAllAnimationAnime(): List<Anime> {
-        return cache.getMemoryCatalog()
+        return getCombinedCatalog()
     }
 
     /**
      * Returns titles belonging to a category (for "See All" screen or pagination).
-     * ZERO network call. Strictly sourced from Ani Worker catalog.
+     * ZERO TMDB calls. Supports ToonWorld WP REST pagination for Hindi shelves.
      */
     suspend fun getAnimeByCategory(category: String, page: Int = 1, pageSize: Int = 40): List<Anime> {
+        val twSearchSpec = com.example.data.anime.ToonWorldCatalogCache.searchSpecForShelfTitle(category)
+        if (twSearchSpec != null) {
+            val res = fetchToonWorldSearchPage(
+                cacheKey = twSearchSpec.cacheKey,
+                categoryId = twSearchSpec.categoryId,
+                searchQuery = twSearchSpec.searchQuery,
+                page = page,
+                forceRefresh = false
+            )
+            return with(com.example.data.anime.ToonWorldCatalogCache) {
+                res.posts.map { it.toAnime() }.distinctBy { it.id }
+            }
+        }
+        val twCatId = com.example.data.anime.ToonWorldCatalogCache.categoryIdForShelfTitle(category)
+        if (twCatId != null) {
+            val res = fetchToonWorldCategoryPage(categoryId = twCatId, page = page, forceRefresh = false)
+            return with(com.example.data.anime.ToonWorldCatalogCache) {
+                res.posts.map { it.toAnime() }.distinctBy { it.id }
+            }
+        }
         val matchingList = getAllAnimeByCategory(category)
         val startIndex = (page - 1) * pageSize
         if (startIndex >= matchingList.size) return emptyList()
@@ -667,12 +882,21 @@ class AnimeCatalogRepository(private val context: Context) {
      * ZERO network call.
      */
     fun isWorkerAnime(id: Int): Boolean {
-        return cache.getAnimeById(id) != null
+        return com.example.data.anime.ToonWorldCatalogCache.isToonWorldId(id) ||
+            detailsMemoryCache.containsKey(id) ||
+            anilistPool.any { it.id == id } ||
+            cache.getAnimeById(id) != null
     }
 
     suspend fun getAnimeDetails(id: Int): Anime? {
+        if (com.example.data.anime.ToonWorldCatalogCache.isToonWorldId(id)) {
+            return com.example.data.anime.ToonWorldCatalogCache.getAnimeById(context, id)
+        }
+        detailsMemoryCache[id]?.let { return it }
         ensureCatalogLoaded()
-        return cache.getAnimeById(id)
+        return detailsMemoryCache[id]
+            ?: anilistPool.firstOrNull { it.id == id }
+            ?: cache.getAnimeById(id)
     }
 
     /**
@@ -686,11 +910,17 @@ class AnimeCatalogRepository(private val context: Context) {
 
     /**
      * Retrieves episode list for a specific season of an Anime from local seasonsData.
-     * ZERO network call.
+     * ZERO TMDB call.
      */
     suspend fun getSeasonEpisodes(animeId: Int, seasonNumber: Int): List<TmdbEpisode> {
-        ensureCatalogLoaded()
-        val anime = cache.getAnimeById(animeId) ?: return emptyList()
+        val anime = if (com.example.data.anime.ToonWorldCatalogCache.isToonWorldId(animeId)) {
+            com.example.data.anime.ToonWorldCatalogCache.getAnimeById(context, animeId)
+        } else {
+            ensureCatalogLoaded()
+            detailsMemoryCache[animeId]
+                ?: anilistPool.firstOrNull { it.id == animeId }
+                ?: cache.getAnimeById(animeId)
+        } ?: return emptyList()
 
         // If it's purely a movie without multiple episodes, return single movie episode
         if (anime.isMovie && (anime.seasonsData.isNullOrEmpty() || anime.seasonsData.values.all { it.size <= 1 })) {
@@ -715,10 +945,10 @@ class AnimeCatalogRepository(private val context: Context) {
             return rawEpList.map { rawEp ->
                 TmdbEpisode(
                     id = rawEp.epNum,
-                    name = "Episode ${rawEp.epNum}",
+                    name = rawEp.title?.takeIf { it.isNotBlank() } ?: "Episode ${rawEp.epNum}",
                     episode_number = rawEp.epNum,
                     overview = null,
-                    still_path = null
+                    still_path = rawEp.thumbnail?.takeIf { it.startsWith("http") }
                 )
             }
         }
@@ -737,7 +967,7 @@ class AnimeCatalogRepository(private val context: Context) {
     }
 
     /**
-     * Fast local search query with ZERO network call.
+     * Fast local search query over AniList pool + legacy cache with ZERO TMDB call.
      */
     suspend fun searchAnime(
         query: String,
@@ -745,24 +975,53 @@ class AnimeCatalogRepository(private val context: Context) {
         contentType: String = "All"
     ): List<Anime> {
         ensureCatalogLoaded()
-        return cache.search(query, genre, contentType)
+        val q = query.trim().lowercase()
+        val g = genre?.trim()?.takeIf { it.isNotEmpty() && !it.equals("All", true) }?.lowercase()
+        val cachedPool = anilistPool.distinctBy { it.id }
+        val localAnilistMatches = cachedPool.filter { anime ->
+            val matchesQ = q.isEmpty() ||
+                anime.displayTitle.lowercase().contains(q) ||
+                anime.title.romaji?.lowercase()?.contains(q) == true ||
+                anime.title.native?.lowercase()?.contains(q) == true
+            val matchesG = g == null || anime.genres?.any { it.lowercase().contains(g) } == true
+            val matchesType = when (contentType.lowercase()) {
+                "movie", "movies" -> anime.isMovie
+                "series", "tv" -> !anime.isMovie
+                else -> true
+            }
+            matchesQ && matchesG && matchesType
+        }
+        val legacyMatches = cache.search(query, genre, contentType)
+        return (localAnilistMatches + legacyMatches).distinctBy { it.id }
     }
 
     /**
-     * Finds similar anime recommendations strictly from the Ani Worker / JSON catalog.
-     * Matches by shared genres, content type (movie/series), and rating.
-     * ZERO external API calls (No TMDB, No AniList).
+     * Finds similar anime recommendations from AniList recommendations cache and local pool.
+     * ZERO TMDB calls.
      */
     suspend fun getSimilarAnime(anime: Anime, limit: Int = 18): List<Anime> {
-        ensureCatalogLoaded()
-        val all = cache.getMemoryCatalog().ifEmpty {
-            try {
-                getAnimeCatalogFlow().first()
-            } catch (e: Exception) {
-                emptyList()
+        val isTw = com.example.data.anime.ToonWorldCatalogCache.isToonWorldId(anime.id)
+        val aniRecs = if (isTw) {
+            emptyList()
+        } else {
+            getAniListRecommendations(anime.id).filter { it.id != anime.id }
+        }
+        if (aniRecs.size >= 6) {
+            return aniRecs.take(limit)
+        }
+        val all = if (isTw) {
+            getCombinedCatalog().distinctBy { it.id }
+        } else {
+            ensureCatalogLoaded()
+            getCombinedCatalog().ifEmpty {
+                try {
+                    getAnimeCatalogFlow().first()
+                } catch (e: Exception) {
+                    emptyList()
+                }
             }
         }
-        if (all.isEmpty()) return emptyList()
+        if (all.isEmpty()) return aniRecs.take(limit)
 
         val currentId = anime.id
         val currentTitle = anime.displayTitle.lowercase()

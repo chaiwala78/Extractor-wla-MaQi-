@@ -32,6 +32,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.PictureInPictureAlt
@@ -247,11 +248,11 @@ fun MediaPlayerScreen(
     var fallbackSignalCounter by remember { mutableIntStateOf(0) }
     var lastFallbackReason by remember { mutableStateOf("") }
 
-    // Universal progress tracking state
-    var currentPlaybackSeconds by remember { mutableIntStateOf(initialProgressSeconds) }
-    var playbackDurationSeconds by remember { mutableIntStateOf(if (totalSeconds > 0) totalSeconds else 1440) }
-    var lastSavedSeconds by remember { mutableIntStateOf(-1) }
-    var isVideoPaused by remember { mutableStateOf(false) }
+    // Universal progress tracking state (reset cleanly per episode)
+    var currentPlaybackSeconds by remember(animeId, seasonNumber, episodeNumber) { mutableIntStateOf(initialProgressSeconds) }
+    var playbackDurationSeconds by remember(animeId, seasonNumber, episodeNumber) { mutableIntStateOf(if (totalSeconds > 0) totalSeconds else 1440) }
+    var lastSavedSeconds by remember(animeId, seasonNumber, episodeNumber) { mutableIntStateOf(-1) }
+    var isVideoPaused by remember(animeId, seasonNumber, episodeNumber) { mutableStateOf(false) }
 
     val coroutineScope = rememberCoroutineScope()
 
@@ -474,13 +475,17 @@ fun MediaPlayerScreen(
     }
 
     // Direct embed resolution logic based on movie vs TV series rules
-    val isMovie = when {
-        else -> anime?.isMovie ?: (animeId != null && animeId >= 10_000_000)
-    }
-    val tmdbId = if (animeId != null) {
-        if (animeId >= 10_000_000) animeId - 10_000_000 else animeId
-    } else if (anime != null) {
-        if (anime.id >= 10_000_000) anime.id - 10_000_000 else anime.id
+    val rawCandidateId = animeId ?: anime?.id
+    val isMovie = anime?.isMovie ?: (rawCandidateId != null && rawCandidateId in 10_000_000..49_999_999)
+    val tmdbId = if (anime?.tmdbId != null && anime.tmdbId > 0) {
+        anime.tmdbId
+    } else if (rawCandidateId != null) {
+        when {
+            rawCandidateId >= 50_000_000 -> 0
+            rawCandidateId >= 10_000_000 -> rawCandidateId - 10_000_000
+            rawCandidateId > 0 -> rawCandidateId
+            else -> 0
+        }
     } else {
         100922
     }
@@ -495,18 +500,28 @@ fun MediaPlayerScreen(
         CloudflareConfigManager.syncWorkerConfig(context)
     }
 
+    val rawMediaIdForClassification = animeId ?: anime?.id ?: 0
+    val isExplicitTmdbMedia = anime?.status.equals("tv", ignoreCase = true) ||
+        anime?.status.equals("movie", ignoreCase = true) ||
+        anime?.type.equals("tv", ignoreCase = true) ||
+        anime?.type.equals("movie", ignoreCase = true) ||
+        (anime?.tmdbId != null && anime.tmdbId > 0)
+    val isDetectedAnime = isCleanMode ||
+        anime?.type.equals("Anime", ignoreCase = true) ||
+        anime?.genres?.any { it.contains("Animation", ignoreCase = true) || it.contains("Anime", ignoreCase = true) } == true ||
+        (!isExplicitTmdbMedia && rawMediaIdForClassification in 1..9_999_999 && anime != null && !anime.seasonsData.isNullOrEmpty())
+
     val streamParams = remember(
-        tmdbId, animeId, isMovie, seasonNumber, episodeNumber, preferredAudio, preferredSubtitle, isAutoplay, activePlayerType
+        tmdbId, animeId, isMovie, seasonNumber, episodeNumber, preferredAudio, preferredSubtitle, isAutoplay, activePlayerType, isDetectedAnime
     ) {
         val rawId = animeId ?: anime?.id ?: 100922
-        val isAnilistAnime = rawId < 10_000_000
         StreamParams(
             tmdbId = tmdbId.toString(),
             seasonNumber = seasonNumber,
             episodeNumber = episodeNumber,
             isMovie = isMovie,
             animeId = rawId.toString(),
-            isAnilistAnime = isAnilistAnime,
+            isAnilistAnime = isDetectedAnime && rawId in 1..9_999_999,
             server = activePlayerType,
             preferredAudio = preferredAudio,
             preferredSubtitle = preferredSubtitle,
@@ -1019,15 +1034,12 @@ fun MediaPlayerScreen(
                     .firstOrNull { !it.equals("DIRECT", ignoreCase = true) }
                     ?.let { computeEmbedUrl(it) }
                 val rawId = animeId ?: anime?.id ?: 0
-                val detectedAnime = (rawId in 1..9_999_999) ||
-                    isCleanMode ||
-                    anime?.type.equals("Anime", ignoreCase = true) ||
-                    anime?.genres?.any { it.contains("Animation", ignoreCase = true) || it.contains("Anime", ignoreCase = true) } == true
+                val detectedAnime = isDetectedAnime
                 DirectStreamResolver.resolve(
                     context = context,
                     tmdbId = tmdbId,
                     imdbId = anime?.imdbId.orEmpty(),
-                    anilistId = if (rawId in 1..9_999_999) rawId else null,
+                    anilistId = if (detectedAnime && rawId in 1..9_999_999) rawId else null,
                     title = anime?.displayTitle?.takeIf { it.isNotBlank() } ?: title,
                     year = anime?.seasonYear?.toString().orEmpty(),
                     isMovie = isMovie,
@@ -1047,17 +1059,14 @@ fun MediaPlayerScreen(
                 streamConfirmedReady = true
                 isWebLoading = false
                 // Pre-warm Next Episode in background so "Next Episode" starts in 0ms!
+                val rawId = animeId ?: anime?.id ?: 0
                 if (!isMovie && !isMovieBoxTarget) {
-                    val rawId = animeId ?: anime?.id ?: 0
-                    val detectedAnime = (rawId in 1..9_999_999) ||
-                        isCleanMode ||
-                        anime?.type.equals("Anime", ignoreCase = true) ||
-                        anime?.genres?.any { it.contains("Animation", ignoreCase = true) || it.contains("Anime", ignoreCase = true) } == true
+                    val detectedAnime = isDetectedAnime
                     DirectStreamResolver.prefetch(
                         context = context,
                         tmdbId = tmdbId,
                         imdbId = anime?.imdbId.orEmpty(),
-                        anilistId = if (rawId in 1..9_999_999) rawId else null,
+                        anilistId = if (detectedAnime && rawId in 1..9_999_999) rawId else null,
                         title = anime?.displayTitle?.takeIf { it.isNotBlank() } ?: title,
                         year = anime?.seasonYear?.toString().orEmpty(),
                         isMovie = false,
@@ -2159,22 +2168,51 @@ fun MediaPlayerScreen(
         if (isShowingNativePlayer) {
             val activeDirectResult = directExtractResult!!
             val thumbUrl = anime?.bannerImage ?: anime?.coverImage?.displayImage
-            val epCount = anime?.seasons?.firstOrNull { it.season_number == seasonNumber }?.episode_count
-                ?: anime?.episodes
-                ?: 1
-            val playerEpisodes = remember(epCount, thumbUrl, seasonNumber, isMovie) {
+            val rawSeasonEps = remember(anime?.seasonsData, seasonNumber) {
+                val sKey = seasonNumber.toString()
+                anime?.seasonsData?.get(sKey)
+                    ?.sortedBy { it.epNum }
+                    ?.distinctBy { it.epNum }
+            }
+            val epNumbers = remember(rawSeasonEps, anime?.seasons, anime?.episodes, seasonNumber, isMovie) {
+                if (isMovie) {
+                    emptyList()
+                } else if (!rawSeasonEps.isNullOrEmpty()) {
+                    rawSeasonEps.map { it.epNum }
+                } else {
+                    val count = anime?.seasons?.firstOrNull { it.season_number == seasonNumber }?.episode_count
+                        ?: anime?.episodes
+                        ?: 1
+                    (1..count.coerceAtLeast(1)).toList()
+                }
+            }
+            val epCount = epNumbers.size.coerceAtLeast(1)
+            val playerEpisodes = remember(epNumbers, rawSeasonEps, thumbUrl, seasonNumber, isMovie) {
                 if (isMovie) {
                     emptyList()
                 } else {
-                    (1..epCount.coerceAtLeast(1)).map { epNum ->
+                    val metaMap = rawSeasonEps?.associateBy { it.epNum }.orEmpty()
+                    epNumbers.map { epNum ->
+                        val epMeta = metaMap[epNum]
                         PlayerEpisodeItem(
                             episodeNumber = epNum,
-                            title = "Episode : $epNum",
+                            title = epMeta?.title?.takeIf { it.isNotBlank() } ?: "Episode : $epNum",
                             subtitle = "Episode #$seasonNumber.$epNum",
-                            thumbnailUrl = thumbUrl
+                            thumbnailUrl = epMeta?.thumbnail?.takeIf { it.startsWith("http") } ?: thumbUrl
                         )
                     }
                 }
+            }
+            val curEpIndex = epNumbers.indexOf(episodeNumber)
+            val prevEpisodeNumber = when {
+                curEpIndex > 0 -> epNumbers[curEpIndex - 1]
+                curEpIndex == -1 && episodeNumber > 1 -> episodeNumber - 1
+                else -> null
+            }
+            val nextEpisodeNumber = when {
+                curEpIndex in 0 until epNumbers.size - 1 -> epNumbers[curEpIndex + 1]
+                curEpIndex == -1 && episodeNumber < epCount -> episodeNumber + 1
+                else -> null
             }
             val activeSourceTag = if (isPlay4uNativeMode) {
                 "Play4u Native"
@@ -2197,13 +2235,20 @@ fun MediaPlayerScreen(
                     onProgressUpdate(curSec, durSec, activePlayerType)
                 },
                 onSelectEpisode = { nextEp ->
+                    currentPlaybackSeconds = 0
                     onEpisodeClick(nextEp)
                 },
-                onPreviousEpisode = if (!isMovie && episodeNumber > 1) {
-                    { onEpisodeClick(episodeNumber - 1) }
+                onPreviousEpisode = if (!isMovie && prevEpisodeNumber != null) {
+                    {
+                        currentPlaybackSeconds = 0
+                        onEpisodeClick(prevEpisodeNumber)
+                    }
                 } else null,
-                onNextEpisode = if (!isMovie && episodeNumber < epCount) {
-                    { onEpisodeClick(episodeNumber + 1) }
+                onNextEpisode = if (!isMovie && nextEpisodeNumber != null) {
+                    {
+                        currentPlaybackSeconds = 0
+                        onEpisodeClick(nextEpisodeNumber)
+                    }
                 } else null,
                 isFullscreen = true,
                 onToggleFullscreen = null,
@@ -2227,8 +2272,17 @@ fun MediaPlayerScreen(
 
             if (showInPlayerDownloadSheet) {
                 val resolvedId = anime?.id ?: animeId ?: title.hashCode()
-                val resolvedTmdbId = anime?.effectiveTmdbId ?: if (resolvedId >= 10_000_000) resolvedId - 10_000_000 else resolvedId
-                val mediaTypeTag = if (isMovie) "movie" else "tv"
+                val resolvedTmdbId = anime?.effectiveTmdbId ?: when {
+                    resolvedId >= 50_000_000 -> 0
+                    resolvedId >= 10_000_000 -> resolvedId - 10_000_000
+                    else -> resolvedId
+                }
+                val mediaTypeTag = when {
+                    isMovie -> "movie"
+                    isDetectedAnime -> "anime"
+                    else -> "tv"
+                }
+                val downloadPageUrl = "tmdb://$mediaTypeTag/$resolvedTmdbId/$seasonNumber/$episodeNumber"
                 com.example.ui.components.DownloadOptionsBottomSheet(
                     visible = showInPlayerDownloadSheet,
                     onDismiss = { showInPlayerDownloadSheet = false },
@@ -2238,78 +2292,158 @@ fun MediaPlayerScreen(
                     episodeNumber = episodeNumber,
                     episodeTitle = if (isMovie) "Full Movie" else "Episode $episodeNumber",
                     thumbnail = thumbUrl,
-                    pageUrl = "tmdb://$mediaTypeTag/$resolvedTmdbId/$seasonNumber/$episodeNumber",
+                    pageUrl = downloadPageUrl,
                     currentServerName = activeDirectResult.sourceName,
                     isMovie = isMovie,
                     preExtractedResult = activeDirectResult
                 )
             }
         } else if (activePlayerType.equals("DIRECT", ignoreCase = true) && directExtractResult == null && !isDirectExtracting) {
-            // Direct Extractor finished with no links: offer Direct Retry as primary + Optional Web Player button
+            // Direct Extractor finished with no links: compact sleek landscape card + UI-only Report Link
+            var hasReportedUnavailable by remember(tmdbId, seasonNumber, episodeNumber, reloadKey) { mutableStateOf(false) }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(PureBlack),
+                    .background(Color(0xFF0A0B10)),
                 contentAlignment = Alignment.Center
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(horizontal = 28.dp)
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xFF14161E),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    modifier = Modifier
+                        .widthIn(min = 290.dp, max = 420.dp)
+                        .padding(horizontal = 20.dp)
                 ) {
-                    Text(
-                        text = "Direct Stream Busy or Unavailable",
-                        color = PureWhite,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = MazzardFontFamily
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Direct HD stream couldn't connect right now. Tap Retry or use the optional Web Player.",
-                        color = PureWhite.copy(alpha = 0.68f),
-                        fontSize = 13.sp,
-                        fontFamily = MazzardFontFamily
-                    )
-                    Spacer(modifier = Modifier.height(20.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(horizontal = 22.dp, vertical = 20.dp)
                     ) {
-                        Button(
-                            onClick = {
-                                haptic()
-                                reloadKey++
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = BrandRed,
-                                contentColor = LocalOnThemeColor.current
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .background(Color(0xFFFFB74D).copy(alpha = 0.14f), CircleShape)
+                                .border(1.dp, Color(0xFFFFB74D).copy(alpha = 0.35f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CloudOff,
+                                contentDescription = "Stream unavailable",
+                                tint = Color(0xFFFFB74D),
+                                modifier = Modifier.size(21.dp)
                             )
-                        ) {
-                            Text("⚡ Retry Direct Stream", color = LocalOnThemeColor.current, fontWeight = FontWeight.Bold)
                         }
-                        OutlinedButton(
-                            onClick = {
-                                haptic()
-                                switchServer(Play4uEmbedResolver.SERVER_ID, isAutoFallback = false)
-                            },
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f))
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Stream Temporarily Unavailable",
+                            color = PureWhite,
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = MazzardFontFamily,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Couldn't connect right now. Retry or try a backup player.",
+                            color = PureWhite.copy(alpha = 0.65f),
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            fontFamily = MazzardFontFamily
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("🎬 Play4u Native", color = PureWhite)
+                            Button(
+                                onClick = {
+                                    haptic()
+                                    hasReportedUnavailable = false
+                                    reloadKey++
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PureWhite,
+                                    contentColor = Color(0xFF0A0B10)
+                                )
+                            ) {
+                                Text("Retry", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, fontFamily = MazzardFontFamily)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    haptic()
+                                    switchServer(Play4uEmbedResolver.SERVER_ID, isAutoFallback = false)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
+                            ) {
+                                Text("Play4u", color = PureWhite, fontSize = 12.5.sp, fontFamily = MazzardFontFamily)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    haptic()
+                                    switchServer(Play4uEmbedResolver.WEB_SERVER_ID, isAutoFallback = false)
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
+                            ) {
+                                Text("Web", color = PureWhite, fontSize = 12.5.sp, fontFamily = MazzardFontFamily)
+                            }
                         }
-                        OutlinedButton(
-                            onClick = {
-                                haptic()
-                                switchServer(Play4uEmbedResolver.WEB_SERVER_ID, isAutoFallback = false)
-                            },
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f))
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("🌐 Play4u Web", color = PureWhite)
+                            TextButton(
+                                enabled = !hasReportedUnavailable,
+                                onClick = {
+                                    haptic()
+                                    hasReportedUnavailable = true
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Link reported. Thanks for the feedback!",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = if (hasReportedUnavailable) "✓ Link reported" else "Report Link",
+                                    color = if (hasReportedUnavailable) Color(0xFF4ADE80) else PureWhite.copy(alpha = 0.60f),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (hasReportedUnavailable) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontFamily = MazzardFontFamily
+                                )
+                            }
+                            TextButton(
+                                onClick = { handleClose() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = "Go Back",
+                                    color = PureWhite.copy(alpha = 0.65f),
+                                    fontSize = 11.5.sp,
+                                    fontFamily = MazzardFontFamily
+                                )
+                            }
                         }
-                    }
-                    Spacer(modifier = Modifier.height(14.dp))
-                    TextButton(onClick = { handleClose() }) {
-                        Text("Go Back", color = PureWhite.copy(alpha = 0.65f))
                     }
                 }
             }

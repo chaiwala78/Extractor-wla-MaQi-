@@ -7,6 +7,7 @@
     <!-- Navigation -->
     <string name="nav_home">होम</string>
     <string name="nav_anime">एनीमे</string>
+    <string name="nav_downloads">डाउनलोड</string>
     <string name="nav_watchlist">वॉचलिस्ट</string>
     <string name="nav_profile">प्रोफ़ाइल</string>
 

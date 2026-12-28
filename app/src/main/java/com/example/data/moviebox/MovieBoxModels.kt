@@ -64,7 +64,8 @@ data class MovieBoxDubVariant(
 data class MovieBoxCastMember(
     val name: String,
     val character: String = "",
-    val avatarUrl: String = ""
+    val avatarUrl: String = "",
+    val personId: Int = 0
 )
 
 data class MovieBoxDetail(

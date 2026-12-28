@@ -18,8 +18,8 @@ import java.util.concurrent.TimeUnit
 /**
  * Multi-Server Direct Stream Extractor for Movies and TV Series.
  *
- * - Queries Servers 39, 33, 31, and 42 in parallel across both Hindi Dubbed and English audio tracks.
- * - Ranks streams by user's preferred audio language (Hindi Dub first) and server reliability (`39 > 33 > 31 > 42`).
+ * - Queries Servers 31, 46, and 42 in parallel across both Hindi Dubbed and English audio tracks.
+ * - Ranks streams by user's preferred audio language (Hindi Dub first) and server reliability (`31 > 46 > 42`).
  */
 object CoreBetaExtractor {
 
@@ -31,9 +31,13 @@ object CoreBetaExtractor {
         "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
     /**
-     * Ordered server IDs by upstream reliability and speed (`39 > 33 > 31 > 42`).
+     * Ordered server IDs by upstream reliability and speed (`31 > 46 > 42`).
+     * - Server 31: Primary Hindi Dub / English direct MP4.
+     * - Server 46: Fast 1080p master.m3u8 HLS (`vedge.cursed.st`, HTTP 206, ~317ms).
+     * - Server 42: Reliable backup HLS/MP4.
+     * Skipped: Server 33 (slow IP-locked 404), Server 39 (disabled upstream HTTP 400), Servers 34/45 (browser-only HTTP 409).
      */
-    val SERVERS = listOf(39, 33, 31, 42)
+    val SERVERS = listOf(31, 46, 42)
     val LANGUAGES = listOf("Hindi", "English")
 
     private val httpClient: OkHttpClient by lazy {
@@ -52,7 +56,7 @@ object CoreBetaExtractor {
     )
 
     /**
-     * Queries all 4 CoreBeta servers (39, 33, 31, 42) × 2 languages (Hindi, English) in parallel
+     * Queries CoreBeta servers (31, 46, 42) × 2 languages (Hindi, English) in parallel
      * and returns ranked [ExtractedStreamLink] items + merged [ExtractedSubtitleTrack] tracks.
      */
     suspend fun extractStreams(
@@ -65,7 +69,7 @@ object CoreBetaExtractor {
         episodeNumber: Int = 1,
         preferredAudio: String = "hi"
     ): CoreBetaExtraction = withContext(Dispatchers.IO) {
-        if (tmdbId <= 0) return@withContext CoreBetaExtraction(emptyList(), emptyList())
+        if (tmdbId <= 0 && imdbId.isBlank() && title.isBlank()) return@withContext CoreBetaExtraction(emptyList(), emptyList())
 
         val allLinks = mutableListOf<ExtractedStreamLink>()
         val allSubtitles = mutableListOf<ExtractedSubtitleTrack>()
@@ -125,16 +129,22 @@ object CoreBetaExtractor {
                 }
             }
 
-            // Give sibling servers a 480ms window to finish so all fast servers (39, 31, 42, 33) appear in the Server Switcher
-            val results = tasks.mapNotNull { job ->
-                if (job.isCompleted) {
-                    job.await()
-                } else {
-                    withTimeoutOrNull(1500L) { job.await() }
+            // Give sibling servers a single shared 450ms grace window (never sequential per-task awaits!)
+            val incomplete = tasks.filter { !it.isCompleted }
+            if (incomplete.isNotEmpty()) {
+                withTimeoutOrNull(450L) {
+                    incomplete.awaitAll()
                 }
             }
             allDoneWatcher.cancel()
-            tasks.forEach { if (!it.isCompleted) it.cancel() }
+            val results = tasks.mapNotNull { job ->
+                if (job.isCompleted && !job.isCancelled) {
+                    try { job.await() } catch (_: Exception) { null }
+                } else {
+                    job.cancel()
+                    null
+                }
+            }
 
             for (res in results) {
                 allLinks.addAll(res.streamLinks)
@@ -243,17 +253,26 @@ object CoreBetaExtractor {
                 )
                 val hakunaKey = AppSecurityUtil.getHakunaHostKeyword()
                 val netfilmKey = AppSecurityUtil.getNetfilmHostKeyword()
-                if ((hakunaKey.isNotBlank() && streamUrl.contains(hakunaKey, ignoreCase = true)) ||
-                    (netfilmKey.isNotBlank() && streamUrl.contains(netfilmKey, ignoreCase = true))
-                ) {
-                    streamHeaders["Referer"] = HAKUNAYMATATA_REFERER
-                } else {
+                val isHakunaHost = hakunaKey.isNotBlank() && streamUrl.contains(hakunaKey, ignoreCase = true)
+                val isNetfilmHost = netfilmKey.isNotBlank() && streamUrl.contains(netfilmKey, ignoreCase = true)
+                val isCursedHost = streamUrl.contains("cursed.st", ignoreCase = true)
+                // bcdnt.hakunaymatata.com rejects Referer headers with HTTP 429; omitting Referer yields HTTP 206 video/mp4
+                // vedge.cursed.st / cursed.st (Server 46 HLS) returns HTTP 206 with no Referer header
+                if (!isHakunaHost && !isNetfilmHost && !isCursedHost) {
                     streamHeaders["Referer"] = API_REFERER
                 }
 
-                val quality = inferQualityFromUrl(streamUrl)
+                val jsonQuality = dataObj.optString("quality", "").trim()
+                val quality = if (jsonQuality.contains("2160") || jsonQuality.contains("1080") ||
+                    jsonQuality.contains("720") || jsonQuality.contains("480") || jsonQuality.contains("360")
+                ) {
+                    jsonQuality
+                } else {
+                    inferQualityFromUrl(streamUrl)
+                }
                 val isHls = streamUrl.contains(".m3u8", ignoreCase = true) ||
-                    streamUrl.contains("/hls/", ignoreCase = true)
+                    streamUrl.contains("/hls/", ignoreCase = true) ||
+                    streamUrl.contains("/hls_mps/", ignoreCase = true)
                 val variantSuffix = if (mediaUrls.length() > 1) " #${i + 1}" else ""
 
                 links.add(
@@ -325,7 +344,7 @@ object CoreBetaExtractor {
     /**
      * Ranks CoreBeta streams by:
      * 1. Preferred audio language (Hindi Dub first when user prefers Hindi)
-     * 2. Server priority (`Server 39 > Server 33 > Server 31 > Server 42`)
+     * 2. Server priority (`Server 31 > Server 46 > Server 42`)
      * 3. Quality (`1080p > 720p > 4K > 480p > 360p`)
      */
     fun rankCoreBetaLinks(
@@ -344,11 +363,10 @@ object CoreBetaExtractor {
                 }
             }.thenBy { link ->
                 when {
-                    link.id.contains("_s39_") -> 0
-                    link.id.contains("_s33_") -> 1
-                    link.id.contains("_s31_") -> 2
-                    link.id.contains("_s42_") -> 3
-                    else -> 4
+                    link.id.contains("_s31_") -> 0
+                    link.id.contains("_s46_") -> 1
+                    link.id.contains("_s42_") -> 2
+                    else -> 3
                 }
             }.thenBy { link ->
                 when (link.quality.uppercase()) {

@@ -103,6 +103,9 @@ fun AnimeScreen(
     onScrollChanged: (Int) -> Unit = {},
     onSearchShortcut: () -> Unit = {},
     onSearchShortcutWithQuery: (String) -> Unit = {},
+    isHindiOnlyMode: Boolean = true,
+    onToggleHindiMode: (Boolean) -> Unit = {},
+    onChannelClick: (categoryId: Int, title: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -156,13 +159,7 @@ fun AnimeScreen(
             lastVisible to total
         }.collect { (lastVisible, total) ->
             if (total > 0 && lastVisible >= total - 5) {
-                if (selectedFilter == AnimeFilterTab.ALL) {
-                    if (visibleAnimationCount < resolvedAnimationList.size) {
-                        visibleAnimationCount = (visibleAnimationCount + 30).coerceAtMost(resolvedAnimationList.size)
-                    } else {
-                        onLoadMoreAllGrid()
-                    }
-                } else if (filterFeed.hasMore && !filterFeed.isLoading && !filterFeed.isLoadingMore) {
+                if (selectedFilter != AnimeFilterTab.ALL && filterFeed.hasMore && !filterFeed.isLoading && !filterFeed.isLoadingMore) {
                     onLoadMoreFilter()
                 }
             }
@@ -225,15 +222,6 @@ fun AnimeScreen(
                     onShuffleClick = pickRandomFromJsonCatalog
                 )
 
-                // Pinned MovieBox Anime Filter Pill Bar
-                AnimeFilterPillBar(
-                    selectedFilter = selectedFilter,
-                    onSelectFilter = { tab ->
-                        triggerHaptic()
-                        onFilterSelect(tab)
-                    }
-                )
-
                 val pullRefreshState = rememberPullToRefreshState()
 
                 PullToRefreshBox(
@@ -259,15 +247,17 @@ fun AnimeScreen(
                 ) {
                     val featuredList = remember(featuredAnime, trendingList, popularList) {
                         val list = mutableListOf<Anime>()
-                        if (featuredAnime != null) {
+                        if (featuredAnime != null &&
+                            !com.example.data.anime.ToonWorldCatalogCache.isToonWorldId(featuredAnime.id)
+                        ) {
                             list.add(featuredAnime)
                         }
-                        if (trendingList.isNotEmpty()) {
-                            list.addAll(trendingList.take(6))
-                        } else if (popularList.isNotEmpty()) {
-                            list.addAll(popularList.take(6))
-                        }
-                        list.distinctBy { it.id }
+                        val candidates = (trendingList.ifEmpty { popularList })
+                            .filter {
+                                !com.example.data.anime.ToonWorldCatalogCache.isToonWorldId(it.id)
+                            }
+                        list.addAll(candidates)
+                        list.distinctBy { it.id }.take(6)
                     }
 
                     val visibleChunked = remember(resolvedAnimationList, visibleAnimationCount) {
@@ -429,15 +419,10 @@ fun AnimeScreen(
                             }
                         } else {
                         // ==========================================
-                        // HERO CAROUSEL WITH FLOATING MUTED-TEXT TABS & HARDWARE GRAPHICS PARALLAX
+                        // 1. HERO CAROUSEL (6 slides — MyDubList + AniList crisp HD banners)
                         // ==========================================
                         if (featuredList.isNotEmpty()) {
                             item(key = "hero_carousel", contentType = "hero_carousel") {
-                                val animeHeroSections = remember(animeCategories) {
-                                    val configured = com.example.data.api.CloudflareConfigManager.currentAnimeSections.filter { it.enabled }
-                                    if (configured.isNotEmpty()) configured else com.example.data.api.CloudflareConfigManager.defaultAnimeSections
-                                }
-
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -454,20 +439,89 @@ fun AnimeScreen(
                                         }
                                 ) {
                                     AnimeHeroCarousel(
-                                        featuredList = featuredList,
+                                        featuredList = featuredList.take(6),
                                         onAnimeClick = onAnimeClick,
                                         onPlayDemo = onPlayDemo,
-                                        sections = animeHeroSections,
+                                        sections = emptyList(),
                                         animeCategories = animeCategories,
                                         onSeeAllClick = onSeeAllClick
                                     )
                                 }
-                                Spacer(modifier = Modifier.height(18.dp))
+                                Spacer(modifier = Modifier.height(10.dp))
                             }
                         }
 
+                        // Compact Zero-TMDB Mode Toggle (Hindi Dub | All / Sub) — cleanly below Hero Banner
+                        item(key = "hindi_dub_toggle_row", contentType = "mode_toggle") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                val onTheme = if (themeColor.luminance() > 0.55f) Color.Black else Color.White
+                                Surface(
+                                    onClick = {
+                                        triggerHaptic()
+                                        onToggleHindiMode(true)
+                                    },
+                                    shape = RoundedCornerShape(50),
+                                    color = if (isHindiOnlyMode) themeColor else Color(0xFF17171D),
+                                    border = BorderStroke(
+                                        0.9.dp,
+                                        if (isHindiOnlyMode) themeColor else Color.White.copy(alpha = 0.14f)
+                                    ),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Hindi Dub",
+                                            color = if (isHindiOnlyMode) onTheme else Color.White.copy(alpha = 0.85f),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (isHindiOnlyMode) FontWeight.Bold else FontWeight.Medium,
+                                            fontFamily = MazzardFontFamily,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    onClick = {
+                                        triggerHaptic()
+                                        onToggleHindiMode(false)
+                                    },
+                                    shape = RoundedCornerShape(50),
+                                    color = if (!isHindiOnlyMode) themeColor else Color(0xFF17171D),
+                                    border = BorderStroke(
+                                        0.9.dp,
+                                        if (!isHindiOnlyMode) themeColor else Color.White.copy(alpha = 0.14f)
+                                    ),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "All / Sub",
+                                            color = if (!isHindiOnlyMode) onTheme else Color.White.copy(alpha = 0.85f),
+                                            fontSize = 11.5.sp,
+                                            fontWeight = if (!isHindiOnlyMode) FontWeight.Bold else FontWeight.Medium,
+                                            fontFamily = MazzardFontFamily,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+
                         // ==========================================
-                        // CONTINUE WATCHING
+                        // 2. CONTINUE WATCHING (only if non-empty)
                         // ==========================================
                         if (continueWatchingList.isNotEmpty()) {
                             item(key = "continue_watching", contentType = "continue_watching") {
@@ -476,296 +530,156 @@ fun AnimeScreen(
                                     onPlayClick = onContinueWatchingPlay,
                                     onDeleteClick = onDeleteContinueWatching
                                 )
-                                Spacer(modifier = Modifier.height(16.dp))
+                                Spacer(modifier = Modifier.height(12.dp))
                             }
                         }
 
                         // ==========================================
-                        // TOP 10 ANIME TRENDING (COMPACT SPOTLIGHT)
+                        // 3–11. CURATED ALTERNATING SHELVES (ONLY Styles 2, 4, 5, 6)
+                        // Zero-iframe MyDubList + AniList + api.ani.zip stack
+                        // Hindi Dub | All / Sub toggle sits cleanly below the Hero Carousel
                         // ==========================================
-                        if (trendingList.isNotEmpty()) {
-                            item(key = "top_10_anime_spotlight", contentType = "top10_ranking") {
-                                CustomCategoryRow(
-                                    title = "Top 10 Anime Trending 🔥",
-                                    animeList = trendingList.take(10),
-                                    cardType = CustomCardType.SMALL,
-                                    badgeText = null,
-                                    showCrownBadge = false,
-                                    badgeColor = null,
-                                    showBadges = false,
+                        val latestTitle = if (isHindiOnlyMode) "Latest Hindi Releases" else "Latest Releases"
+                        val trendingTitle = if (isHindiOnlyMode) "Trending Hindi Anime" else "Trending Now"
+                        val topRatedTitle = "Top Rated Classics"
+                        val moviesTitle = if (isHindiOnlyMode) "Hindi Anime Movies" else "Anime Movies"
+
+                        val latestItems = animeCategories["Latest Hindi Releases"]
+                            ?: animeCategories["Latest Releases"]
+                            ?: emptyList()
+                        val trendingShelfItems = animeCategories["Trending Hindi Anime"]
+                            ?: animeCategories["Trending Now"]
+                            ?: trendingList
+                        val fantasyItems = animeCategories["Fantasy & Isekai"].orEmpty()
+                        val actionItems = animeCategories["Action & Shonen"].orEmpty()
+                        val romanceItems = animeCategories["Romance & Comedy"].orEmpty()
+                        val topRatedItems = animeCategories["Top Rated Classics"].orEmpty()
+                        val animeMoviesItems = animeCategories["Hindi Anime Movies"]
+                            ?: animeCategories["Anime Movies"]
+                            ?: emptyList()
+
+                        // 4. Latest Hindi Releases (MyDubList + AniList) -> Style 4: Clean Portrait Posters
+                        if (latestItems.isNotEmpty()) {
+                            item(key = "shelf_latest_hindi_releases", contentType = "mb_clean_shelf") {
+                                MovieBoxCleanShelfRow(
+                                    title = latestTitle,
+                                    items = latestItems.take(12),
                                     onAnimeClick = onAnimeClick,
-                                    watchlist = watchlist
+                                    onSeeAllClick = onSeeAllClick,
+                                    useSpaciousAnimeCard = true
                                 )
-                                Spacer(modifier = Modifier.height(14.dp))
                             }
                         }
 
-                        // ==========================================
-                        // LIVE MOVIEBOX ANIME SHELVES INTERLEAVED WITH MAQI HUBS
-                        // (MaQi's own pacing & style — zero Country/Year dropdown clutter)
-                        // ==========================================
-                        val displayShelves = animeCategories.entries
-                            .filter { (key, list) ->
-                                list.isNotEmpty() &&
-                                    !key.equals("Trending Now 🔥", ignoreCase = true) &&
-                                    !key.equals("Top Anime", ignoreCase = true)
-                            }
-                            .toList()
-
-                        if (displayShelves.isEmpty() && latestAddedAnime.isNotEmpty()) {
-                            item(key = "latest_added_anime_fallback", contentType = "category_row") {
-                                CustomCategoryRow(
-                                    title = "On-Air & New Releases ✨",
-                                    animeList = latestAddedAnime,
-                                    cardType = CustomCardType.STANDARD,
-                                    badgeText = "NEW",
-                                    showCrownBadge = false,
-                                    badgeColor = null,
-                                    showBadges = true,
+                        // 5. Trending Hindi Anime (MyDubList + AniList) -> Style 2: Big 1–10 Ranked Cards
+                        if (trendingShelfItems.isNotEmpty()) {
+                            item(key = "shelf_trending_ranked", contentType = "top10_shelf") {
+                                TopTenRankedShelfRow(
+                                    title = trendingTitle,
+                                    items = trendingShelfItems.take(10),
                                     onAnimeClick = onAnimeClick,
-                                    watchlist = watchlist
+                                    onSeeAllClick = onSeeAllClick,
+                                    useBigNumbers = true
                                 )
-                                Spacer(modifier = Modifier.height(14.dp))
                             }
                         }
 
-                        displayShelves.forEachIndexed { index, (categoryName, list) ->
-                            val isFreshShelf = index == 0 || categoryName.contains("On-Air", ignoreCase = true)
-                            item(key = "cat_$categoryName", contentType = "anime_category_row") {
-                                CustomCategoryRow(
-                                    title = categoryName,
-                                    animeList = list,
-                                    cardType = CustomCardType.STANDARD,
-                                    badgeText = if (isFreshShelf) "NEW" else null,
-                                    showCrownBadge = false,
-                                    badgeColor = null,
-                                    showBadges = isFreshShelf,
+                        // 6. Fantasy & Isekai (MyDubList + AniList) -> Style 5: 2-Row Stacked Compact Shelf
+                        if (fantasyItems.isNotEmpty()) {
+                            item(key = "shelf_fantasy_isekai", contentType = "stacked_compact") {
+                                StackedCompactShelfRow(
+                                    title = "Fantasy & Isekai",
+                                    items = fantasyItems.take(12),
                                     onAnimeClick = onAnimeClick,
-                                    watchlist = watchlist
+                                    onSeeAllClick = onSeeAllClick,
+                                    rowsPerColumn = 2
                                 )
-                                Spacer(modifier = Modifier.height(14.dp))
-                            }
-
-                            // Interleaved MaQi Visual Hubs for rhythm & rich discovery
-                            when (index) {
-                                0 -> {
-                                    // Hub 1: Classic Anime Legends Franchise Strip
-                                    item(key = "anime_classic_franchises_hub", contentType = "classic_franchises") {
-                                        MaQiClassicFranchisesRow(
-                                            onFranchiseClick = { query -> onSearchShortcutWithQuery(query) }
-                                        )
-                                        Spacer(modifier = Modifier.height(14.dp))
-                                    }
-                                }
-                                2 -> {
-                                    // Hub 2: Otherworld Portals (Isekai & Fantasy Ranked Collections)
-                                    item(key = "anime_otherworld_portals_hub", contentType = "otherworld_cards") {
-                                        AnimeMovieGenreCardsSection(
-                                            title = "Otherworld Portals 🌀",
-                                            subtitle = "Reborn heroes, game realms & dark fantasy sagas",
-                                            cards = MovieGenreCardDefaults.otherworldCards,
-                                            onCardClick = onMovieGenreCardClick,
-                                            cardWidthDp = 196,
-                                            cardHeightDp = 122,
-                                            useFrostedBadge = true
-                                        )
-                                        Spacer(modifier = Modifier.height(14.dp))
-                                    }
-                                }
-                                4 -> {
-                                    // Hub 3: Studio Spotlight (3-poster stacked cards)
-                                    item(key = "anime_studio_spotlight_hub", contentType = "studio_spotlight") {
-                                        StudioSpotlightRow(
-                                            trendingList = trendingList,
-                                            popularList = popularList,
-                                            animeCategories = animeCategories,
-                                            onAnimeClick = onAnimeClick
-                                        )
-                                        Spacer(modifier = Modifier.height(14.dp))
-                                    }
-                                }
-                                6 -> {
-                                    // Hub 4: Sweet Love horizontal banner cards
-                                    item(key = "anime_sweet_love_hub", contentType = "sweet_love_cards") {
-                                        AnimeMovieGenreCardsSection(
-                                            title = "Sweet Love 💕",
-                                            subtitle = "Harem, romance & heartfelt relationship sagas",
-                                            cards = MovieGenreCardDefaults.sweetLoveCards,
-                                            onCardClick = onMovieGenreCardClick,
-                                            cardWidthDp = 188,
-                                            cardHeightDp = 118,
-                                            useFrostedBadge = true
-                                        )
-                                        Spacer(modifier = Modifier.height(14.dp))
-                                    }
-                                }
-                                9 -> {
-                                    // Hub 5: Seasonal Anime Hot Lists
-                                    item(key = "anime_seasonal_showcase_hub", contentType = "seasonal_showcase") {
-                                        SeasonalAnimeRow(
-                                            trendingList = trendingList,
-                                            popularList = popularList,
-                                            animeCategories = animeCategories,
-                                            onAnimeClick = onAnimeClick
-                                        )
-                                        Spacer(modifier = Modifier.height(14.dp))
-                                    }
-                                }
-                                11 -> {
-                                    // Hub 6: Watch In Your Language (Hindi, Tamil, Telugu, Malayalam, Kannada, English)
-                                    item(key = "anime_regional_languages_hub", contentType = "regional_languages") {
-                                        MaQiAnimeLanguageRow(
-                                            onLanguageClick = { langQuery -> onSearchShortcutWithQuery(langQuery) }
-                                        )
-                                        Spacer(modifier = Modifier.height(14.dp))
-                                    }
-                                }
-                                13 -> {
-                                    // Hub 7: Animation Studios & Worlds (Pixar, Disney, DreamWorks, Ghibli, Kids Classics)
-                                    item(key = "anime_animation_studios_hub", contentType = "animation_studios") {
-                                        MaQiClassicFranchisesRow(
-                                            title = "Animation Studios & Worlds 🏰",
-                                            subtitle = "Pixar, Disney, DreamWorks, Ghibli & Kids classics",
-                                            franchises = MovieGenreCardDefaults.animationStudioCards,
-                                            onFranchiseClick = { query -> onSearchShortcutWithQuery(query) }
-                                        )
-                                        Spacer(modifier = Modifier.height(14.dp))
-                                    }
-                                }
                             }
                         }
 
-                        // Ensure key MaQi hubs still render gracefully even if fewer shelves loaded
-                        if (displayShelves.size <= 4) {
-                            item(key = "anime_studio_spotlight_fallback", contentType = "studio_spotlight") {
-                                StudioSpotlightRow(
-                                    trendingList = trendingList,
-                                    popularList = popularList,
-                                    animeCategories = animeCategories,
-                                    onAnimeClick = onAnimeClick
+                        // 7. Action & Shonen (MyDubList + AniList) -> Style 4: Clean Portrait Posters
+                        if (actionItems.isNotEmpty()) {
+                            item(key = "shelf_action_shonen", contentType = "mb_clean_shelf") {
+                                MovieBoxCleanShelfRow(
+                                    title = "Action & Shonen",
+                                    items = actionItems.take(12),
+                                    onAnimeClick = onAnimeClick,
+                                    onSeeAllClick = onSeeAllClick,
+                                    useSpaciousAnimeCard = true
                                 )
-                                Spacer(modifier = Modifier.height(14.dp))
-                            }
-                        }
-                        if (displayShelves.size <= 9) {
-                            item(key = "anime_seasonal_showcase_fallback", contentType = "seasonal_showcase") {
-                                SeasonalAnimeRow(
-                                    trendingList = trendingList,
-                                    popularList = popularList,
-                                    animeCategories = animeCategories,
-                                    onAnimeClick = onAnimeClick
-                                )
-                                Spacer(modifier = Modifier.height(14.dp))
-                            }
-                        }
-                        if (displayShelves.size <= 11) {
-                            item(key = "anime_regional_languages_fallback", contentType = "regional_languages") {
-                                MaQiAnimeLanguageRow(
-                                    onLanguageClick = { langQuery -> onSearchShortcutWithQuery(langQuery) }
-                                )
-                                Spacer(modifier = Modifier.height(14.dp))
                             }
                         }
 
-                        // ==========================================
-                        // MOVIE HORIZONTAL CARDS SLIDER (CUSTOM POSTERS)
-                        // User clicks card -> Opens Ranked Genre Movies Screen
-                        // ==========================================
-                        item(key = "movie_horizontal_genre_cards", contentType = "movie_horizontal_cards") {
-                            AnimeMovieGenreCardsSection(
-                                cards = MovieGenreCardDefaults.defaultCards,
-                                onCardClick = onMovieGenreCardClick
+                        // 8. Romance & Comedy (MyDubList + AniList) -> Style 4: Clean Portrait Posters
+                        if (romanceItems.isNotEmpty()) {
+                            item(key = "shelf_romance_comedy", contentType = "mb_clean_shelf") {
+                                MovieBoxCleanShelfRow(
+                                    title = "Romance & Comedy",
+                                    items = romanceItems.take(12),
+                                    onAnimeClick = onAnimeClick,
+                                    onSeeAllClick = onSeeAllClick,
+                                    useSpaciousAnimeCard = true
+                                )
+                            }
+                        }
+
+                        // 9. Top Rated Classics (MyDubList + AniList) -> Style 5: 2-Row Stacked Compact Shelf
+                        if (topRatedItems.isNotEmpty()) {
+                            item(key = "shelf_top_rated_classics", contentType = "stacked_compact") {
+                                StackedCompactShelfRow(
+                                    title = topRatedTitle,
+                                    items = topRatedItems.take(12),
+                                    onAnimeClick = onAnimeClick,
+                                    onSeeAllClick = onSeeAllClick,
+                                    rowsPerColumn = 2
+                                )
+                            }
+                        }
+
+                        // 10. Hindi Anime Movies (MyDubList + AniList) -> Style 4: Clean Portrait Posters
+                        if (animeMoviesItems.isNotEmpty()) {
+                            item(key = "shelf_anime_movies", contentType = "mb_clean_shelf") {
+                                MovieBoxCleanShelfRow(
+                                    title = moviesTitle,
+                                    items = animeMoviesItems.take(12),
+                                    onAnimeClick = onAnimeClick,
+                                    onSeeAllClick = onSeeAllClick,
+                                    useSpaciousAnimeCard = true
+                                )
+                            }
+                        }
+
+                        // 11. Top Anime Studios -> Style 6: Studio Spotlight Cards (very bottom above attribution)
+                        item(key = "shelf_top_anime_studios", contentType = "studio_spotlight") {
+                            StudioSpotlightRow(
+                                trendingList = trendingList,
+                                popularList = popularList,
+                                animeCategories = animeCategories,
+                                onAnimeClick = onAnimeClick,
+                                title = "Top Anime Studios"
                             )
-                            Spacer(modifier = Modifier.height(18.dp))
                         }
 
-                        // ==========================================
-                        // ANIMATION: 3 COLUMN ENDLESS SCROLL
-                        // ==========================================
-                        if (resolvedAnimationList.isNotEmpty()) {
-                            item(key = "animation_header", contentType = "header") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .width(4.dp)
-                                            .height(18.dp)
-                                            .clip(RoundedCornerShape(2.dp))
-                                            .background(themeColor)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "Explore Anime Catalog 🎌",
-                                        style = MaterialTheme.typography.titleMedium.copy(
-                                            fontWeight = FontWeight.ExtraBold,
-                                            fontFamily = MazzardFontFamily,
-                                            color = Color.White
-                                        )
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Surface(
-                                        color = themeColor.copy(alpha = 0.18f),
-                                        shape = RoundedCornerShape(12.dp),
-                                        border = BorderStroke(0.5.dp, themeColor.copy(alpha = 0.4f))
-                                    ) {
-                                        Text(
-                                            text = "${resolvedAnimationList.size} Titles",
-                                            color = themeColor,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            fontFamily = MazzardFontFamily,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.height(6.dp))
-                            }
+                        item(key = "anime_banner_ad", contentType = "banner_ad") {
+                            com.example.ui.components.MaQiBannerAdSlot(
+                                placement = com.example.data.ads.AdBannerPlacement.HOME,
+                                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+                            )
+                        }
 
-                            items(
-                                items = visibleChunked,
-                                key = { row -> row.firstOrNull()?.id ?: row.hashCode() },
-                                contentType = { "animation_3col_row" }
-                            ) { rowItems ->
-                                Row(
-                                    modifier = Modifier
-                                        .animateItem()
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 5.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    rowItems.forEach { anime ->
-                                        Box(modifier = Modifier.weight(1f)) {
-                                            AnimeGridPosterCard(
-                                                anime = anime,
-                                                onClick = { onAnimeClick(anime.id) }
-                                            )
-                                        }
-                                    }
-                                    repeat(3 - rowItems.size) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
-                                }
-                            }
-
-                            if (visibleAnimationCount < resolvedAnimationList.size || isLoadingMoreAllGrid) {
-                                item(key = "loading_more_animation", contentType = "loading_more") {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(vertical = 16.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(26.dp),
-                                            color = themeColor,
-                                            strokeWidth = 2.5.dp
-                                        )
-                                    }
-                                }
+                        item(key = "mydublist_attribution", contentType = "footer") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "Dub list: MyDubList (CC BY 4.0)",
+                                    color = Color.White.copy(alpha = 0.42f),
+                                    fontSize = 11.sp,
+                                    fontFamily = MazzardFontFamily
+                                )
                             }
                         }
 
@@ -817,80 +731,6 @@ fun AnimeScreen(
         }
     }
 }
-
-@Composable
-private fun AnimeFilterPillBar(
-    selectedFilter: AnimeFilterTab,
-    onSelectFilter: (AnimeFilterTab) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val themeColor = LocalThemeColor.current
-    val onTheme = if (themeColor.luminance() > 0.55f) Color.Black else Color.White
-    val rowState = rememberLazyListState()
-    val tabs = remember { AnimeFilterTab.entries }
-
-    LaunchedEffect(selectedFilter) {
-        val idx = tabs.indexOf(selectedFilter)
-        if (idx >= 0) {
-            rowState.animateScrollToItem((idx - 1).coerceAtLeast(0))
-        }
-    }
-
-    LazyRow(
-        state = rowState,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier
-            .fillMaxWidth()
-            .background(PureBlack)
-            .testTag("anime_filter_pill_bar")
-    ) {
-        items(tabs, key = { it.name }) { tab ->
-            val isSelected = tab == selectedFilter
-            val bgColor by animateColorAsState(
-                targetValue = if (isSelected) themeColor else Color(0xFF17171D),
-                animationSpec = tween(200),
-                label = "anime_pill_bg_${tab.name}"
-            )
-            val textColor by animateColorAsState(
-                targetValue = if (isSelected) onTheme else Color.White.copy(alpha = 0.82f),
-                animationSpec = tween(200),
-                label = "anime_pill_text_${tab.name}"
-            )
-            val borderColor by animateColorAsState(
-                targetValue = if (isSelected) themeColor else Color.White.copy(alpha = 0.12f),
-                animationSpec = tween(200),
-                label = "anime_pill_border_${tab.name}"
-            )
-
-            Surface(
-                onClick = { onSelectFilter(tab) },
-                shape = RoundedCornerShape(50),
-                color = bgColor,
-                border = BorderStroke(1.dp, borderColor),
-                modifier = Modifier
-                    .height(34.dp)
-                    .testTag("anime_filter_pill_${tab.name.lowercase()}")
-            ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 14.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = tab.label,
-                        color = textColor,
-                        fontSize = 12.5.sp,
-                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        fontFamily = MazzardFontFamily,
-                        maxLines = 1
-                    )
-                }
-            }
-        }
-    }
-}
-
 
 @Composable
 fun AnimeScreenSkeleton(
@@ -1249,6 +1089,7 @@ fun StudioSpotlightRow(
     popularList: List<Anime>,
     animeCategories: Map<String, List<Anime>>,
     onAnimeClick: (Int) -> Unit,
+    title: String = "Studio Spotlight ⚡",
     modifier: Modifier = Modifier
 ) {
     val onSeeAllClick = LocalSeeAllClick.current
@@ -1271,7 +1112,7 @@ fun StudioSpotlightRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 12.dp)
+            .padding(vertical = 13.dp)
     ) {
         Row(
             modifier = Modifier
@@ -1281,10 +1122,11 @@ fun StudioSpotlightRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Studio Spotlight ⚡",
+                text = title,
                 color = WhiteColor,
                 fontSize = 17.sp,
-                fontWeight = FontWeight.ExtraBold
+                fontWeight = FontWeight.Bold,
+                fontFamily = PlusJakartaSansFontFamily
             )
         }
 

@@ -39,6 +39,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -77,12 +79,8 @@ fun HomeHeroTextTabBar(
 ) {
     val themeColor = LocalThemeColor.current
     val rowState = rememberLazyListState()
-    val tabs = remember(isCastleMode) {
-        if (isCastleMode) {
-            listOf(HomeCategoryTab.ALL, HomeCategoryTab.MOVIES, HomeCategoryTab.SERIES)
-        } else {
-            HomeCategoryTab.entries
-        }
+    val tabs = remember {
+        listOf(HomeCategoryTab.ALL, HomeCategoryTab.MOVIES, HomeCategoryTab.SERIES)
     }
     val clampedAlpha = backdropAlpha.coerceIn(0f, 1f)
 
@@ -134,7 +132,7 @@ fun HomeHeroTextTabBar(
                         .testTag("home_category_pill_${tab.name.lowercase()}")
                 ) {
                     Text(
-                        text = if (isCastleMode && tab == HomeCategoryTab.ALL) "Home" else tab.label,
+                        text = tab.label,
                         color = textColor,
                         fontSize = if (isSelected) 15.5.sp else 14.sp,
                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
@@ -235,6 +233,60 @@ fun MovieBoxCleanShelfRow(
     onAnimeClick: (Int) -> Unit,
     onSeeAllClick: (String, List<Anime>) -> Unit,
     showAllButton: Boolean = true,
+    useSpaciousAnimeCard: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    if (items.isEmpty()) return
+    val triggerHaptic = rememberHapticFeedback()
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = if (useSpaciousAnimeCard) 15.dp else 13.dp)
+            .testTag("mb_clean_shelf_${title.lowercase().replace(" ", "_")}")
+    ) {
+        MovieBoxSectionHeader(
+            title = title,
+            showAllButton = showAllButton,
+            onAllClick = {
+                triggerHaptic()
+                onSeeAllClick(title, items)
+            }
+        )
+
+        Spacer(modifier = Modifier.height(if (useSpaciousAnimeCard) 12.dp else 10.dp))
+
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            items(
+                items = items.take(12),
+                key = { "${title}_${it.id}" }
+            ) { anime ->
+                MovieBoxCleanPosterCard(
+                    anime = anime,
+                    onClick = { onAnimeClick(anime.id) },
+                    useSpaciousAnimeCard = useSpaciousAnimeCard
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Clean Top 10 numbered shelf row reusing [MovieBoxSectionHeader] and [RankedPosterCard].
+ * Set [useBigNumbers] = true for the bold Netflix-style overlapping 1-10 outlined numeral cards.
+ */
+@Composable
+fun TopTenRankedShelfRow(
+    title: String,
+    items: List<Anime>,
+    onAnimeClick: (Int) -> Unit,
+    onSeeAllClick: (String, List<Anime>) -> Unit,
+    showAllButton: Boolean = true,
+    useBigNumbers: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     if (items.isEmpty()) return
@@ -244,7 +296,7 @@ fun MovieBoxCleanShelfRow(
         modifier = modifier
             .fillMaxWidth()
             .padding(vertical = 13.dp)
-            .testTag("mb_clean_shelf_${title.lowercase().replace(" ", "_")}")
+            .testTag("mb_top10_shelf_${title.lowercase().replace(" ", "_")}")
     ) {
         MovieBoxSectionHeader(
             title = title,
@@ -259,18 +311,202 @@ fun MovieBoxCleanShelfRow(
 
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (useBigNumbers) 14.dp else 12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            items(
-                items = items.take(15),
-                key = { "${title}_${it.id}" }
-            ) { anime ->
-                MovieBoxCleanPosterCard(
-                    anime = anime,
-                    onClick = { onAnimeClick(anime.id) }
+            itemsIndexed(
+                items = items.take(10),
+                key = { idx, anime -> "${title}_${idx}_${anime.id}" }
+            ) { idx, anime ->
+                if (useBigNumbers) {
+                    BigRankedPosterCard(
+                        rank = idx + 1,
+                        anime = anime,
+                        onClick = { onAnimeClick(anime.id) }
+                    )
+                } else {
+                    RankedPosterCard(
+                        rank = idx + 1,
+                        anime = anime,
+                        onClick = { onAnimeClick(anime.id) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+private val BigRankShadowStyle = TextStyle(
+    fontSize = 104.sp,
+    fontWeight = FontWeight.Black,
+    fontFamily = MazzardFontFamily,
+    color = Color.Black.copy(alpha = 0.92f),
+    letterSpacing = (-5).sp
+)
+
+private val BigRankMetallicStrokeStyle = TextStyle(
+    fontSize = 104.sp,
+    fontWeight = FontWeight.Black,
+    fontFamily = MazzardFontFamily,
+    color = Color(0xFF656C7A),
+    letterSpacing = (-5).sp,
+    drawStyle = Stroke(
+        width = 7.5f,
+        miter = 8f,
+        join = StrokeJoin.Round
+    )
+)
+
+private val BigRankGunmetalCoreStyle = TextStyle(
+    fontSize = 104.sp,
+    fontWeight = FontWeight.Black,
+    fontFamily = MazzardFontFamily,
+    color = Color(0xFF13151A),
+    letterSpacing = (-5).sp
+)
+
+private val BigRankTitaniumHighlightStyle = TextStyle(
+    fontSize = 104.sp,
+    fontWeight = FontWeight.Black,
+    fontFamily = MazzardFontFamily,
+    color = Color(0xFFAEB5C4),
+    letterSpacing = (-5).sp,
+    drawStyle = Stroke(
+        width = 2f,
+        miter = 8f,
+        join = StrokeJoin.Round
+    )
+)
+
+@Composable
+private fun BigRankedPosterCard(
+    rank: Int,
+    anime: Anime,
+    onClick: () -> Unit
+) {
+    val isDoubleDigit = rank >= 10
+    val hasHindiTag = remember(anime.id, anime.displayTitle, anime.isHindiDubbed, anime.originalLanguage) {
+        anime.isHindiDubbed ||
+            anime.originalLanguage.equals("hi", ignoreCase = true) ||
+            anime.displayTitle.contains("hindi", ignoreCase = true)
+    }
+    val realScore = remember(anime.averageScore) {
+        val s = anime.averageScore
+        if (s != null && s > 0) String.format(Locale.US, "%.1f", s / 10.0) else null
+    }
+    val onPosterPeek = LocalPosterPeekCallback.current
+
+    Column(
+        modifier = Modifier
+            .width(if (isDoubleDigit) 158.dp else 148.dp)
+            .captureContainerOrigin()
+            .bouncyCombinedClickable(
+                pressedScale = 0.94f,
+                onLongClick = onPosterPeek?.let { peek -> { peek(anime) } },
+                onClick = onClick
+            )
+            .testTag("big_ranked_card_${rank}_${anime.id}")
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(168.dp)
+        ) {
+            // Big stylized 1-10 outlined ranking numeral behind bottom-left of poster
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .offset(x = (-4).dp, y = 8.dp)
+            ) {
+                Text(
+                    text = "$rank",
+                    style = BigRankShadowStyle,
+                    modifier = Modifier.offset(x = 3.dp, y = 3.dp)
+                )
+                Text(
+                    text = "$rank",
+                    style = BigRankMetallicStrokeStyle
+                )
+                Text(
+                    text = "$rank",
+                    style = BigRankGunmetalCoreStyle
+                )
+                Text(
+                    text = "$rank",
+                    style = BigRankTitaniumHighlightStyle,
+                    modifier = Modifier.offset(x = (-0.5).dp, y = (-0.5).dp)
                 )
             }
+
+            // Clean portrait poster overlapping the numeral
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .width(108.dp)
+                    .height(158.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF15161C))
+                    .border(0.8.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+            ) {
+                AsyncImage(
+                    model = anime.coverImage.displayImage,
+                    contentDescription = anime.displayTitle,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                if (hasHindiTag) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(5.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color.Black.copy(alpha = 0.58f))
+                            .padding(horizontal = 5.dp, vertical = 1.5.dp)
+                    ) {
+                        Text(
+                            text = "Hindi",
+                            color = PureWhite.copy(alpha = 0.92f),
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = MazzardFontFamily
+                        )
+                    }
+                }
+
+                if (realScore != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(5.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color.Black.copy(alpha = 0.68f))
+                            .padding(horizontal = 4.5.dp, vertical = 1.5.dp)
+                    ) {
+                        Text(
+                            text = "★ $realScore",
+                            color = Color(0xFFFFD700),
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = MazzardFontFamily
+                        )
+                    }
+                }
+            }
+        }
+
+        if (LocalShowLabels.current) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = anime.displayTitle,
+                color = Color(0xFFDCDDE6),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                fontFamily = MazzardFontFamily,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 24.dp)
+            )
         }
     }
 }
@@ -401,18 +637,29 @@ fun CompactMiniLandscapeShelfRow(
 @Composable
 private fun MovieBoxCleanPosterCard(
     anime: Anime,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    useSpaciousAnimeCard: Boolean = false
 ) {
     val hasHindiTag = remember(anime.id, anime.displayTitle, anime.isHindiDubbed, anime.originalLanguage) {
         anime.isHindiDubbed ||
             anime.originalLanguage.equals("hi", ignoreCase = true) ||
             anime.displayTitle.contains("hindi", ignoreCase = true)
     }
+    val realScore = remember(anime.averageScore, anime.imdbRating, useSpaciousAnimeCard) {
+        if (!useSpaciousAnimeCard) {
+            null
+        } else {
+            val scoreVal = anime.imdbRating?.takeIf { it > 0.0 }
+                ?: anime.averageScore?.takeIf { it > 0 }?.let { it / 10.0 }
+            scoreVal?.let { String.format(Locale.US, "%.1f", it) }
+        }
+    }
 
+    val cardShape = RoundedCornerShape(12.dp)
     val onPosterPeek = LocalPosterPeekCallback.current
     Column(
         modifier = Modifier
-            .width(112.dp)
+            .width(if (useSpaciousAnimeCard) 128.dp else 112.dp)
             .captureContainerOrigin()
             .bouncyCombinedClickable(
                 pressedScale = 0.95f,
@@ -424,9 +671,16 @@ private fun MovieBoxCleanPosterCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(160.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .height(if (useSpaciousAnimeCard) 184.dp else 160.dp)
+                .clip(cardShape)
                 .background(Color(0xFF14151C))
+                .then(
+                    if (useSpaciousAnimeCard) {
+                        Modifier.border(0.6.dp, Color.White.copy(alpha = 0.08f), cardShape)
+                    } else {
+                        Modifier
+                    }
+                )
         ) {
             AsyncImage(
                 model = anime.coverImage.displayImage,
@@ -436,31 +690,72 @@ private fun MovieBoxCleanPosterCard(
             )
 
             if (hasHindiTag) {
+                if (useSpaciousAnimeCard) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(7.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.94f))
+                            .padding(horizontal = 7.dp, vertical = 2.5.dp)
+                    ) {
+                        Text(
+                            text = "HINDI",
+                            color = Color(0xFF101218),
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = PlusJakartaSansFontFamily,
+                            letterSpacing = 0.3.sp,
+                            maxLines = 1
+                        )
+                    }
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.56f))
+                            .padding(horizontal = 5.5.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "Hindi",
+                            color = PureWhite.copy(alpha = 0.92f),
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = MazzardFontFamily
+                        )
+                    }
+                }
+            }
+
+            if (realScore != null) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(6.dp)
+                        .align(Alignment.BottomEnd)
+                        .padding(7.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.56f))
-                        .padding(horizontal = 5.5.dp, vertical = 2.dp)
+                        .background(Color.Black.copy(alpha = 0.72f))
+                        .padding(horizontal = 6.dp, vertical = 2.5.dp)
                 ) {
                     Text(
-                        text = "Hindi",
-                        color = PureWhite.copy(alpha = 0.92f),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Medium,
-                        fontFamily = MazzardFontFamily
+                        text = "★ $realScore",
+                        color = Color(0xFFFFCA28),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = MazzardFontFamily,
+                        maxLines = 1
                     )
                 }
             }
         }
 
-        if (LocalShowLabels.current) {
+        if (LocalShowLabels.current || useSpaciousAnimeCard) {
             Spacer(modifier = Modifier.height(7.dp))
             Text(
                 text = anime.displayTitle,
-                color = Color(0xFFDCDDE6),
-                fontSize = 12.sp,
+                color = if (useSpaciousAnimeCard) Color(0xFFE6E8F0) else Color(0xFFDCDDE6),
+                fontSize = if (useSpaciousAnimeCard) 12.5.sp else 12.sp,
                 fontWeight = FontWeight.Medium,
                 fontFamily = MazzardFontFamily,
                 maxLines = 1,
@@ -1332,8 +1627,8 @@ fun TabbedCleanShelfSection(
 }
 
 /**
- * 3-Row Stacked Compact List Shelf (YouTube Music / Prime style):
- * Fits 9-12 titles inside one compact horizontal scroll band with crisp mini thumbnails & metadata.
+ * Stacked Compact List Shelf (YouTube Music / Prime style):
+ * Fits compact mini-thumbnail cards with metadata inside one horizontal scroll band.
  */
 @Composable
 fun StackedCompactShelfRow(
@@ -1341,16 +1636,19 @@ fun StackedCompactShelfRow(
     items: List<Anime>,
     onAnimeClick: (Int) -> Unit,
     onSeeAllClick: (String, List<Anime>) -> Unit,
+    rowsPerColumn: Int = 3,
     modifier: Modifier = Modifier
 ) {
     if (items.isEmpty()) return
     val triggerHaptic = rememberHapticFeedback()
-    val columns = remember(items) { items.take(15).chunked(3) }
+    val safeRows = rowsPerColumn.coerceIn(1, 4)
+    val columns = remember(items, safeRows) { items.take(16).chunked(safeRows) }
+    val onPosterPeek = LocalPosterPeekCallback.current
 
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp)
+            .padding(vertical = 10.dp)
             .testTag("stacked_compact_${title.lowercase().replace(" ", "_")}")
     ) {
         MovieBoxSectionHeader(
@@ -1386,13 +1684,21 @@ fun StackedCompactShelfRow(
                             }
                             anime.genres?.firstOrNull()?.takeIf { it.isNotBlank() }?.let { add(it) }
                         }.joinToString(" · ")
+                        val hasHindi = anime.isHindiDubbed ||
+                            anime.originalLanguage.equals("hi", ignoreCase = true) ||
+                            anime.displayTitle.contains("hindi", ignoreCase = true)
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(10.dp))
-                                .bouncyClickable(pressedScale = 0.97f) { onAnimeClick(anime.id) }
+                                .captureContainerOrigin()
+                                .bouncyCombinedClickable(
+                                    pressedScale = 0.97f,
+                                    onLongClick = onPosterPeek?.let { peek -> { peek(anime) } },
+                                    onClick = { onAnimeClick(anime.id) }
+                                )
                                 .padding(vertical = 3.dp, horizontal = 2.dp)
                                 .testTag("compact_stack_card_${anime.id}")
                         ) {
@@ -1427,7 +1733,7 @@ fun StackedCompactShelfRow(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                if (anime.isHindiDubbed || anime.displayTitle.contains("hindi", ignoreCase = true)) {
+                                if (hasHindi) {
                                     Spacer(modifier = Modifier.height(3.dp))
                                     Box(
                                         modifier = Modifier

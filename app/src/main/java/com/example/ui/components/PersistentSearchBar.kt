@@ -136,13 +136,13 @@ fun PersistentSearchBar(
     val containerBrush = if (isFloatingOverHero) {
         Brush.verticalGradient(
             colors = listOf(
-                Color(0xFF0A0B10).copy(alpha = 0.55f + 0.40f * scrollFraction),
-                if (ambientColor != Color.Transparent) {
-                    ambientColor.copy(alpha = 0.10f * (1f - scrollFraction))
+                Color(0xFF0A0B10).copy(alpha = 0.60f + 0.38f * scrollFraction),
+                if (ambientColor != Color.Transparent && scrollFraction < 0.3f) {
+                    ambientColor.copy(alpha = 0.10f * (1f - scrollFraction / 0.3f))
                 } else {
-                    Color(0xFF0A0B10).copy(alpha = 0.25f + 0.65f * scrollFraction)
+                    Color(0xFF0A0B10).copy(alpha = (0.30f + 0.67f * scrollFraction).coerceAtMost(0.97f))
                 },
-                Color(0xFF0A0B10).copy(alpha = 0.90f * scrollFraction)
+                Color(0xFF0A0B10).copy(alpha = (0.95f * scrollFraction).coerceIn(0f, 0.96f))
             )
         )
     } else {
